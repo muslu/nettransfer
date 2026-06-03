@@ -13,6 +13,7 @@ Detay dosyada; burada **tek satır pointer + hook** (~150 karakter altı).
 - [İlk yapım — 2026-06-03](project-initial-build-2026-06-03.md) — port 2396 + .emr + TTL + GitHub Actions tek seferde eklendi
 - [3kr.org sunucu kurulum](project-3kr-server-setup.md) — 185.122.200.38, Apache vhost + Let's Encrypt + /install 302 redirect
 - [v0.2.0 mtime + remote-dir + wire NTF5](project-v0.2.0-mtime-and-remote-dir.md) — content drift tespiti, alt klasör seçimi
+- [v0.3.0 renkli UI + hot-reload](project-v0.3.0-color-ui.md) — ANSI banner, animasyonlu progress, token store hot-reload
 
 ## User
 

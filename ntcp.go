@@ -116,6 +116,111 @@ func die(format string, args ...any) {
 }
 
 // ---------------------------------------------------------------------------
+// Terminal styling. Colors and cursor tricks are only emitted when stderr is
+// a TTY — when output is piped to a file or to journald they are suppressed
+// so the logs stay grep-able. Each helper returns the input unchanged in
+// non-TTY mode so callers don't need to branch.
+var isTTY bool
+
+func init() {
+	if fi, err := os.Stderr.Stat(); err == nil {
+		isTTY = (fi.Mode() & os.ModeCharDevice) != 0
+	}
+}
+
+const (
+	ansiReset    = "\x1b[0m"
+	ansiBold     = "\x1b[1m"
+	ansiDim      = "\x1b[2m"
+	ansiRed      = "\x1b[31m"
+	ansiGreen    = "\x1b[32m"
+	ansiYellow   = "\x1b[33m"
+	ansiBlue     = "\x1b[34m"
+	ansiMagenta  = "\x1b[35m"
+	ansiCyan     = "\x1b[36m"
+	ansiBrightCy = "\x1b[96m"
+	ansiClearLn  = "\x1b[2K"
+	ansiHideCur  = "\x1b[?25l"
+	ansiShowCur  = "\x1b[?25h"
+)
+
+func paint(code, s string) string {
+	if !isTTY {
+		return s
+	}
+	return code + s + ansiReset
+}
+
+// Convenience wrappers — the readable names make banner code less noisy.
+func cBold(s string) string   { return paint(ansiBold, s) }
+func cDim(s string) string    { return paint(ansiDim, s) }
+func cRed(s string) string    { return paint(ansiRed, s) }
+func cGreen(s string) string  { return paint(ansiGreen, s) }
+func cYellow(s string) string { return paint(ansiYellow, s) }
+func cBlue(s string) string   { return paint(ansiBlue, s) }
+func cCyan(s string) string   { return paint(ansiCyan, s) }
+func cBCyan(s string) string  { return paint(ansiBrightCy, s) }
+
+// banner prints the ntcp logo + tagline. Tagline is appended only when there
+// is room (TTY); piped output gets a single plain line for grep-ability.
+func banner(tagline string) {
+	if !isTTY {
+		fmt.Fprintln(os.Stderr, "ntcp — "+tagline)
+		return
+	}
+	logo := `
+   ███╗   ██╗████████╗ ██████╗██████╗
+   ████╗  ██║╚══██╔══╝██╔════╝██╔══██╗
+   ██╔██╗ ██║   ██║   ██║     ██████╔╝
+   ██║╚██╗██║   ██║   ██║     ██╔═══╝
+   ██║ ╚████║   ██║   ╚██████╗██║
+   ╚═╝  ╚═══╝   ╚═╝    ╚═════╝╚═╝     `
+	fmt.Fprintln(os.Stderr, cBCyan(logo))
+	if tagline != "" {
+		fmt.Fprintln(os.Stderr, "   "+cDim(tagline))
+	}
+	fmt.Fprintln(os.Stderr)
+}
+
+// step prints a numbered/colored progress note (used by install / init flows).
+func step(icon, msg string) {
+	fmt.Fprintf(os.Stderr, "  %s %s\n", cCyan(icon), msg)
+}
+func okMsg(msg string)   { fmt.Fprintf(os.Stderr, "  %s %s\n", cGreen("✓"), msg) }
+func warnMsg(msg string) { fmt.Fprintf(os.Stderr, "  %s %s\n", cYellow("!"), msg) }
+func errMsg(msg string)  { fmt.Fprintf(os.Stderr, "  %s %s\n", cRed("✗"), msg) }
+
+// humanBytes formats a byte count with a binary-unit suffix (MiB / GiB).
+func humanBytes(n uint64) string {
+	const k = 1024
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+	case n >= k:
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(k))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// humanDuration renders a Duration as mm:ss for short waits and h:mm:ss for
+// anything past an hour. Used by the progress bar's ETA field.
+func humanDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	s := int(d.Seconds() + 0.5)
+	h := s / 3600
+	m := (s % 3600) / 60
+	sec := s % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, sec)
+	}
+	return fmt.Sprintf("%02d:%02d", m, sec)
+}
+
+// ---------------------------------------------------------------------------
 // One BASE_DIR holds everything: cert.pem, key.pem, tokens.txt, data/. The
 // default works for the service install (root-writable); the override env or
 // the optional positional arg lets you run as a regular user during testing.
@@ -142,10 +247,11 @@ func dataDirFor(base string) string { return filepath.Join(base, "data") }
 // Token store. Tokens are random 32-byte values, presented as base64url to the
 // user, and persisted as `sha256:<hex>` lines (mode 0600). Comments allowed.
 type TokenStore struct {
-	path    string
-	mu      sync.RWMutex
-	hashes  map[[sha256.Size]byte]struct{}
-	expires map[[sha256.Size]byte]time.Time // zero / absent = no expiry (persistent)
+	path     string
+	mu       sync.Mutex
+	hashes   map[[sha256.Size]byte]struct{}
+	expires  map[[sha256.Size]byte]time.Time // zero / absent = no expiry (persistent)
+	lastMod  time.Time                       // mtime observed on last load — drives hot-reload
 }
 
 func openTokenStore(path string) (*TokenStore, error) {
@@ -214,6 +320,9 @@ func openTokenStore(path string) (*TokenStore, error) {
 			}
 		}
 	}
+	if fi, err := os.Stat(path); err == nil {
+		ts.lastMod = fi.ModTime()
+	}
 	return ts, nil
 }
 
@@ -222,8 +331,13 @@ func (ts *TokenStore) Verify(token string) bool {
 		return false
 	}
 	h := sha256.Sum256([]byte(token))
-	ts.mu.RLock()
-	defer ts.mu.RUnlock()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	// Hot-reload: if tokens.txt was touched (e.g. `ntcp token` added a line)
+	// re-parse it into the maps so the daemon does not need a restart.
+	if fi, err := os.Stat(ts.path); err == nil && fi.ModTime().After(ts.lastMod) {
+		ts.reloadLocked()
+	}
 	now := time.Now()
 	// 256-bit token => exhaustive search is fine. Walk all hashes and OR the
 	// constant-time match (AND not-expired) into a single byte.
@@ -237,6 +351,52 @@ func (ts *TokenStore) Verify(token string) bool {
 		match |= cmp & notExpired
 	}
 	return match == 1
+}
+
+// reloadLocked must be called with ts.mu held. It re-parses tokens.txt into
+// fresh maps so that out-of-band additions (ntcp token / init) are picked
+// up without restarting the daemon.
+func (ts *TokenStore) reloadLocked() {
+	data, err := os.ReadFile(ts.path)
+	if err != nil {
+		return
+	}
+	hashes := map[[sha256.Size]byte]struct{}{}
+	expires := map[[sha256.Size]byte]time.Time{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		const pfx = "sha256:"
+		if !strings.HasPrefix(line, pfx) {
+			continue
+		}
+		rest := strings.TrimPrefix(line, pfx)
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		raw, err := hex.DecodeString(fields[0])
+		if err != nil || len(raw) != sha256.Size {
+			continue
+		}
+		var k [sha256.Size]byte
+		copy(k[:], raw)
+		hashes[k] = struct{}{}
+		for _, kv := range fields[1:] {
+			if strings.HasPrefix(kv, "expires=") {
+				if exp, err := time.Parse(time.RFC3339, strings.TrimPrefix(kv, "expires=")); err == nil {
+					expires[k] = exp
+				}
+			}
+		}
+	}
+	ts.hashes = hashes
+	ts.expires = expires
+	if fi, err := os.Stat(ts.path); err == nil {
+		ts.lastMod = fi.ModTime()
+	}
 }
 
 // AppendNew generates a new token, persists its hash (and optional expiry),
@@ -1314,25 +1474,77 @@ func transferAttempt(host string, port int, token string, files []localFile) err
 		}
 	}()
 
-	// Progress monitor
-	mon := time.NewTicker(200 * time.Millisecond)
+	// Progress monitor — animated bar + throughput + ETA when on a TTY,
+	// plain "N%  (a/b MiB)" line otherwise (so piped output stays readable).
+	mon := time.NewTicker(120 * time.Millisecond)
 	defer mon.Stop()
+	monDone := make(chan struct{})
+	startWall := time.Now()
+	const barWidth = 28
+	spinner := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	if isTTY {
+		fmt.Fprint(os.Stderr, ansiHideCur)
+	}
 	go func() {
-		for range mon.C {
+		defer close(monDone)
+		var spinIdx int
+		for {
+			select {
+			case <-senderDone:
+				return
+			case <-mon.C:
+			}
 			d := done.Load()
-			pct := 100
-			if pending > 0 {
+			var pct int
+			if pending == 0 {
+				pct = 100
+			} else if d >= pending {
+				pct = 100
+			} else {
 				pct = int(d * 100 / pending)
 			}
-			fmt.Fprintf(os.Stderr, "\r%d%%  (%d/%d MiB)   ", pct, d/(1<<20), pending/(1<<20))
-			if d >= pending {
-				return
+			elapsed := time.Since(startWall).Seconds()
+			mbps := 0.0
+			if elapsed > 0 {
+				mbps = float64(d) / elapsed / (1 << 20)
+			}
+			eta := time.Duration(0)
+			if mbps > 0 && pending > d {
+				eta = time.Duration(float64(pending-d)/(mbps*(1<<20))) * time.Second
+			}
+			if isTTY {
+				filled := barWidth * pct / 100
+				if filled > barWidth {
+					filled = barWidth
+				}
+				bar := cGreen(strings.Repeat("█", filled)) +
+					cDim(strings.Repeat("░", barWidth-filled))
+				fmt.Fprintf(os.Stderr, "\r%s%s %s %s %s  %s  %s MiB/s  ETA %s   ",
+					ansiClearLn,
+					cCyan(spinner[spinIdx]),
+					bar,
+					cBold(fmt.Sprintf("%3d%%", pct)),
+					cDim("|"),
+					cDim(fmt.Sprintf("%5s / %s", humanBytes(d), humanBytes(pending))),
+					cYellow(fmt.Sprintf("%5.1f", mbps)),
+					cBlue(humanDuration(eta)),
+				)
+				spinIdx = (spinIdx + 1) % len(spinner)
+			} else {
+				// Non-TTY: one line per second-ish, no \r tricks.
+				fmt.Fprintf(os.Stderr, "%3d%%  %s/%s  %.1f MiB/s\n",
+					pct, humanBytes(d), humanBytes(pending), mbps)
 			}
 		}
 	}()
 
 	<-senderDone
-	fmt.Fprint(os.Stderr, "\r")
+	<-monDone
+	if isTTY {
+		fmt.Fprint(os.Stderr, "\r"+ansiClearLn+ansiShowCur)
+	} else {
+		fmt.Fprint(os.Stderr, "\n")
+	}
 
 	if !failed.Load() {
 		var hb [chunkHeaderSize]byte
@@ -1374,6 +1586,8 @@ func selfPath() string {
 }
 
 func install() {
+	banner("installing system service")
+	step("→", fmt.Sprintf("registering %s service", cBold(runtime.GOOS)))
 	switch runtime.GOOS {
 	case "linux":
 		installLinux()
@@ -1384,7 +1598,9 @@ func install() {
 	default:
 		die("unsupported OS %q", runtime.GOOS)
 	}
+	okMsg(cBold("service registered and started"))
 	// Bootstrap a token after the service is installed.
+	step("→", "generating bootstrap token")
 	base := defaultBaseDir()
 	_ = os.MkdirAll(base, 0o700)
 	ts, err := openTokenStore(filepath.Join(base, "tokens.txt"))
@@ -1396,17 +1612,24 @@ func install() {
 	if err != nil {
 		die("token: %v", err)
 	}
-	fmt.Println()
-	fmt.Println("ntcp installed.")
-	fmt.Println("Send a file from any client with:")
-	fmt.Printf("  ntcp <file_or_dir> <this_host[:%d]> %s\n", DefaultPort, tok)
+	okMsg("token created")
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, cBold("  Send a file from any client:"))
+	fmt.Fprintf(os.Stderr, "    %s %s %s %s\n",
+		cGreen("ntcp"),
+		cCyan("<file_or_dir>"),
+		cCyan(fmt.Sprintf("<this_host[:%d]>", DefaultPort)),
+		cYellow(tok),
+	)
+	fmt.Fprintln(os.Stderr)
 	if mc.Mode == "ttl" && mc.DefaultTTL > 0 {
-		fmt.Printf("\nToken expires at %s (TTL %s).\n",
-			time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339), mc.DefaultTTL)
+		warnMsg(fmt.Sprintf("token expires at %s (TTL %s)",
+			cBold(time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339)),
+			cBold(mc.DefaultTTL.String())))
 	} else {
-		fmt.Println("\nToken is persistent (no expiry). Run `ntcp init` to switch to TTL mode.")
+		step("ℹ", cDim("token is persistent — run `ntcp init` to switch to TTL mode"))
 	}
-	fmt.Println("Keep that token safe; it is shown only once.")
+	warnMsg(cBold("keep that token safe — it is shown only once."))
 }
 
 func uninstall() {
@@ -1655,16 +1878,23 @@ func initCmd(base string) {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		die("mkdir %s: %v", base, err)
 	}
-	fmt.Println("ntcp token modu seçimi:")
-	fmt.Println("  [1] Kalıcı (varsayılan) — token süresiz geçerli, manuel silinene kadar kullanılır")
-	fmt.Println("  [2] Süreli (TTL)        — token belirtilen süre sonunda otomatik geçersiz olur")
-	fmt.Print("Seçim [1-2] (varsayılan 1): ")
+	banner("token mode setup")
+	fmt.Fprintln(os.Stderr, cBold("  Token modu seçimi:"))
+	fmt.Fprintf(os.Stderr, "    %s %s    %s\n",
+		cCyan("[1]"), cBold("Kalıcı"),
+		cDim("token süresiz geçerli, manuel silinene kadar kullanılır"))
+	fmt.Fprintf(os.Stderr, "    %s %s    %s\n",
+		cCyan("[2]"), cBold("Süreli (TTL)"),
+		cDim("token belirtilen süre sonunda otomatik geçersiz olur"))
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintf(os.Stderr, "  %s Seçim %s: ", cGreen("?"), cDim("[1-2] (varsayılan 1)"))
 	choice := readLine()
 
 	mc := ModeConfig{Mode: "persistent"}
 	if choice == "2" {
 		mc.Mode = "ttl"
-		fmt.Print("TTL süresi (ör. 1h, 24h, 7d) [24h]: ")
+		fmt.Fprintf(os.Stderr, "  %s TTL süresi %s: ",
+			cGreen("?"), cDim("(ör. 1h, 24h, 7d) [24h]"))
 		s := readLine()
 		if s == "" {
 			s = "24h"
@@ -1686,26 +1916,34 @@ func initCmd(base string) {
 	if err != nil {
 		die("token: %v", err)
 	}
-	fmt.Println()
-	fmt.Println("Mod kaydedildi:", modeConfigPath(base))
-	fmt.Println("Yeni token (sadece bir kez gösterilir):")
-	fmt.Println("  " + tok)
+	fmt.Fprintln(os.Stderr)
+	okMsg(fmt.Sprintf("Mod kaydedildi: %s", cDim(modeConfigPath(base))))
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, cBold("  Yeni token") + cDim(" (sadece bir kez gösterilir):"))
+	fmt.Fprintf(os.Stderr, "    %s\n", cYellow(tok))
 	if mc.Mode == "ttl" {
-		fmt.Printf("Geçerlilik: %s (%s sonra)\n",
-			time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339), mc.DefaultTTL)
+		warnMsg(fmt.Sprintf("Geçerlilik: %s (%s sonra)",
+			cBold(time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339)),
+			cBold(mc.DefaultTTL.String())))
 	} else {
-		fmt.Println("Geçerlilik: süresiz (manuel silinene kadar)")
+		step("ℹ", cDim("Geçerlilik: süresiz (manuel silinene kadar)"))
 	}
-	fmt.Println()
-	fmt.Println("Yeni token üretmek için:")
+	fmt.Fprintln(os.Stderr)
+	fmt.Fprintln(os.Stderr, cBold("  Yeni token üretmek için:"))
 	if mc.Mode == "ttl" {
-		fmt.Printf("  ntcp token              # varsayılan %s TTL\n", mc.DefaultTTL)
-		fmt.Println("  ntcp token --ttl 30m   # özel TTL")
-		fmt.Println("  ntcp token --ttl 0     # kalıcı (geçersiz kılma)")
+		fmt.Fprintf(os.Stderr, "    %s              %s\n",
+			cGreen("ntcp token"), cDim("varsayılan "+mc.DefaultTTL.String()+" TTL"))
+		fmt.Fprintf(os.Stderr, "    %s   %s\n",
+			cGreen("ntcp token --ttl 30m"), cDim("özel TTL"))
+		fmt.Fprintf(os.Stderr, "    %s     %s\n",
+			cGreen("ntcp token --ttl 0"), cDim("kalıcı (override)"))
 	} else {
-		fmt.Println("  ntcp token             # kalıcı")
-		fmt.Println("  ntcp token --ttl 1h    # süreli (override)")
+		fmt.Fprintf(os.Stderr, "    %s             %s\n",
+			cGreen("ntcp token"), cDim("kalıcı"))
+		fmt.Fprintf(os.Stderr, "    %s    %s\n",
+			cGreen("ntcp token --ttl 1h"), cDim("süreli (override)"))
 	}
+	fmt.Fprintln(os.Stderr)
 }
 
 // ---------------------------------------------------------------------------
@@ -1763,30 +2001,51 @@ func tokenCmd(args []string) {
 // main
 // ===========================================================================
 func usage() {
-	fmt.Fprintf(os.Stderr, `usage:
-  ntcp <local> <host[:port]> <token> [remote-dir]   # send file or directory
-  ntcp install                                       # install as service + first token
-  ntcp init [BASE_DIR]                               # set token mode (persistent / ttl)
-  ntcp uninstall                                     # remove service
-  ntcp daemon [BASE_DIR]                             # run foreground (service entry)
-  ntcp token [--ttl <duration>] [BASE_DIR]           # generate token (TTL: 1h, 24h, 7d)
-
-remote-dir:
-  Optional relative path under the server data dir. Must NOT be absolute and
-  must NOT contain "..". Examples:
-    ntcp ./site.tar 1.2.3.4 TOKEN
-        -> writes <server data>/site.tar
-    ntcp ./build/ 1.2.3.4 TOKEN releases/2026-06-03/
-        -> writes <server data>/releases/2026-06-03/build/<files>
-    ntcp ./index.css 1.2.3.4 TOKEN css/main.css
-        -> writes <server data>/css/main.css (renames the file)
-
-env:
-  NTCP_PORT          listen/connect port (default %d)
-  NTCP_BASE          server data dir (default %s)
-  NTCP_INSECURE=1    skip TOFU pinning (testing only)
-  NTCP_FINGERPRINT   pin expected server SHA-256 fingerprint
-`, DefaultPort, defaultBaseDir())
+	banner("secure resumable file transfer")
+	w := os.Stderr
+	fmt.Fprintln(w, cBold("USAGE"))
+	fmt.Fprintf(w, "  %s %s %s %s %s\n",
+		cGreen("ntcp"), cCyan("<local>"), cCyan("<host[:port]>"),
+		cCyan("<token>"), cDim("[remote-dir]"))
+	fmt.Fprintln(w, cDim("      send a file or directory to the server"))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("SERVICE"))
+	fmt.Fprintf(w, "  %s %s        %s\n", cGreen("ntcp"), cCyan("install"),
+		cDim("install as service + generate first token"))
+	fmt.Fprintf(w, "  %s %s %s   %s\n", cGreen("ntcp"), cCyan("init"), cDim("[BASE_DIR]"),
+		cDim("set token mode (persistent / ttl)"))
+	fmt.Fprintf(w, "  %s %s       %s\n", cGreen("ntcp"), cCyan("uninstall"),
+		cDim("remove service"))
+	fmt.Fprintf(w, "  %s %s %s %s\n", cGreen("ntcp"), cCyan("daemon"), cDim("[BASE_DIR]"),
+		cDim("run foreground (service entry)"))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("TOKENS"))
+	fmt.Fprintf(w, "  %s %s %s %s\n", cGreen("ntcp"), cCyan("token"),
+		cDim("[--ttl <1h|24h|7d>]"), cDim("[BASE_DIR]"))
+	fmt.Fprintln(w, cDim("      generate a new token (optionally time-limited)"))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("EXAMPLES"))
+	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
+		"ntcp ./site.tar 1.2.3.4 "+cYellow("TOKEN"))
+	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
+		"ntcp ./build/ 1.2.3.4 "+cYellow("TOKEN")+" releases/2026-06-03/")
+	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
+		"ntcp ./index.css 1.2.3.4 "+cYellow("TOKEN")+" css/main.css")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("REMOTE-DIR"))
+	fmt.Fprintln(w, cDim("  Optional 4th argument: relative path under the server data dir."))
+	fmt.Fprintln(w, cDim("  Must NOT be absolute and must NOT contain \"..\""))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("ENV"))
+	fmt.Fprintf(w, "  %s            %s (default %s)\n", cCyan("NTCP_PORT"),
+		cDim("listen/connect port"), cYellow(strconv.Itoa(DefaultPort)))
+	fmt.Fprintf(w, "  %s            %s\n", cCyan("NTCP_BASE"),
+		cDim("server data dir (default "+defaultBaseDir()+")"))
+	fmt.Fprintf(w, "  %s=1      %s\n", cCyan("NTCP_INSECURE"),
+		cDim("skip TOFU pinning (testing only)"))
+	fmt.Fprintf(w, "  %s     %s\n", cCyan("NTCP_FINGERPRINT"),
+		cDim("pin expected server SHA-256 fingerprint"))
+	fmt.Fprintln(w)
 }
 
 func main() {

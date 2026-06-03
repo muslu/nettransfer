@@ -12,9 +12,24 @@
 
 $ErrorActionPreference = "Stop"
 
+function Step($msg)   { Write-Host "  -> $msg" -ForegroundColor Cyan }
+function Ok($msg)     { Write-Host "  $([char]0x2713) $msg" -ForegroundColor Green }
+function Warn($msg)   { Write-Host "  ! $msg" -ForegroundColor Yellow }
+function Fail($msg)   { Write-Host "  X $msg" -ForegroundColor Red; exit 1 }
+
+$banner = @"
+
+   ###    ##    ######## ######  ######
+   #### # ##        ##   ##      ##  ##
+   ## ## ###        ##   ##      ######
+   ##  ####         ##   ##      ##
+   ##   ###         ##    ######  ##
+"@
+Write-Host $banner -ForegroundColor Cyan
+Write-Host "   secure resumable file transfer`n" -ForegroundColor DarkGray
+
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
-    Write-Error "ntcp installer must run as Administrator."
-    exit 1
+    Fail "ntcp installer must run as Administrator."
 }
 
 # Detect arch
@@ -31,18 +46,27 @@ $installDir = "$env:ProgramFiles\ntcp"
 $dest = Join-Path $installDir "ntcp.exe"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
-Write-Host "==> downloading $binUrl"
+Step "detected windows/$arch"
+Step "downloading $binUrl"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$ProgressPreference = 'Continue'
 Invoke-WebRequest -Uri $binUrl -OutFile $dest -UseBasicParsing
-Write-Host "==> installed binary at $dest"
+Ok "installed binary at $dest"
 
-Write-Host "==> registering service and generating first token"
+Step "registering service and generating first token"
 & $dest install
 
 Write-Host ""
-Write-Host "==> Token modu secimi icin (yonetici olarak):"
-Write-Host "    ntcp init"
-Write-Host "    [1] Kalici  - token suresiz gecerli"
-Write-Host "    [2] Sureli  - TTL ile otomatik gecersiz (1h, 24h, 7d)"
+Write-Host "  +-- Token modu secimi" -ForegroundColor Cyan
+Write-Host "  |  " -ForegroundColor Cyan -NoNewline
+Write-Host "ntcp init" -ForegroundColor Green
+Write-Host "  |    " -ForegroundColor Cyan -NoNewline; Write-Host "[1] " -ForegroundColor White -NoNewline; Write-Host "Kalici  - token suresiz gecerli"
+Write-Host "  |    " -ForegroundColor Cyan -NoNewline; Write-Host "[2] " -ForegroundColor White -NoNewline; Write-Host "Sureli  - TTL ile otomatik gecersiz (1h, 24h, 7d)"
+Write-Host "  |  " -ForegroundColor Cyan
+Write-Host "  |  " -ForegroundColor Cyan -NoNewline; Write-Host "not: " -ForegroundColor DarkGray -NoNewline; Write-Host "atlanirsa kurulumdaki token kalici olarak saklanir."
+Write-Host "  +--" -ForegroundColor Cyan
 Write-Host ""
-Write-Host "    Bu adim atlanirsa kurulumda uretilen token kalici olarak kalir."
+Write-Host "  i  " -ForegroundColor Blue -NoNewline
+Write-Host "Daha fazla bilgi: " -NoNewline
+Write-Host "https://github.com/muslu/nettransfer" -ForegroundColor DarkGray
+Write-Host ""
