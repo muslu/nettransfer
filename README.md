@@ -1,93 +1,175 @@
-# nettransfer
+# ntcp — nettransfer
 
+> İki sunucu arasında **hızlı, kesintisiz, kaldığı yerden devam eden, güvenli**
+> dosya ve klasör transferi. Tek dosya Go binary, stdlib-only, dış bağımlılık yok.
 
+[![release](https://github.com/muslu/nettransfer/actions/workflows/release.yml/badge.svg)](https://github.com/muslu/nettransfer/actions/workflows/release.yml)
+[![ci](https://github.com/muslu/nettransfer/actions/workflows/ci.yml/badge.svg)](https://github.com/muslu/nettransfer/actions/workflows/ci.yml)
 
-## Getting started
+---
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+## Özellikler
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+- **Tek komut transfer** — `ntcp dosya ip.ad.re.si token` — fazlası yok
+- **Kaldığı yerden devam** — 4 MiB blok bitmap'i (`.emr.bm`) ile kesinti sonrası sadece eksik bloklar gönderilir
+- **TLS 1.3 + TOFU pinning** — kendinden imzalı sertifika, `~/.ntcp/known_hosts` benzeri pinleme
+- **SHA-256 token store** — raw token asla diske yazılmaz; constant-time karşılaştırma
+- **TTL token modu** — `ntcp init` ile kalıcı / süreli (1h, 24h, 7d) token seçimi; süre dolan token otomatik geçersizleşir
+- **Çoklu blok paralel decode** — `runtime.NumCPU()` kadar worker, `pwrite` ile güvenli yazım
+- **CRC32-Castagnoli** her blok için hatalı veri tespiti
+- **Cross-platform** — Linux, macOS, Windows tek binary; systemd / launchd / Windows Service entegrasyonu
+- **Rate limit + bağlantı tavanı** — flood koruması (60 istek/IP/dk, 100 eşzamanlı bağlantı)
+- **Path confinement** — server tarafında alıcı klasörü dışına yazılamaz
 
-## Add your files
+## Kurulum
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+### Linux / macOS
 
+```bash
+curl -fsSL 3kr.org/install | sudo sh
 ```
-cd existing_repo
-git remote add origin http://gitlab.makdos.biz/cloudinu/nettransfer.git
-git branch -M main
-git push -uf origin main
+
+### Windows (yönetici PowerShell)
+
+```powershell
+irm 3kr.org/install.ps1 | iex
 ```
 
-## Integrate with your tools
+### Manuel indirme
 
-- [ ] [Set up project integrations](http://gitlab.makdos.biz/cloudinu/nettransfer/-/settings/integrations)
+`https://github.com/muslu/nettransfer/releases/latest/download/ntcp-<os>-<arch>[.exe]` — Linux/macOS için chmod +x, Windows için doğrudan çalıştırın.
 
-## Collaborate with your team
+Desteklenen platformlar: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/386`.
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+## Hızlı Başlangıç
 
-## Test and Deploy
+### Alıcı sunucu (bir kez)
 
-Use the built-in continuous integration in GitLab.
+```bash
+# Kurulum servis olarak kaydeder, ilk token'ı bastırır
+sudo ntcp install
 
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
+# (opsiyonel) Token modunu seç — kalıcı veya süreli TTL
+sudo ntcp init
+```
 
-***
+`ntcp install` sonrası ekrana basılan token'ı not edin. Ek token üretmek için `sudo ntcp token --ttl 1h`.
 
-# Editing this README
+### Gönderen makine
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```bash
+ntcp /yol/dosya 1.2.3.4 <token>
+# veya port belirterek
+ntcp /yol/klasor 1.2.3.4:2396 <token>
+```
 
-## Suggestions for a good README
+Bir klasör verilirse içeriği yinelemeli olarak kopyalanır. Aynı komut tekrar çalıştırılırsa kesilen transfer kaldığı yerden devam eder.
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+## Komutlar
 
-## Name
-Choose a self-explaining name for your project.
+| Komut | Açıklama |
+|---|---|
+| `ntcp <local> <host[:2396]> <token>` | Dosya/klasör gönder (asgari kullanım) |
+| `ntcp install` | Servis kur + ilk token üret |
+| `ntcp init [BASE_DIR]` | Token modu seç (kalıcı / süreli TTL) |
+| `ntcp token [--ttl 1h] [BASE_DIR]` | Yeni token üret |
+| `ntcp daemon [BASE_DIR]` | Foreground (servis entry) |
+| `ntcp uninstall` | Servisi kaldır |
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+## Token Modları
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+`ntcp init` interaktif olarak iki seçenek sunar:
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+| Mod | Davranış |
+|---|---|
+| **Kalıcı** | Token süresiz geçerli, manuel silinene kadar kullanılır |
+| **Süreli (TTL)** | Token belirtilen süre (`1h`, `24h`, `7d`) sonunda otomatik geçersiz olur |
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+Mod `<BASE_DIR>/mode.txt` dosyasına kaydedilir. Süresi geçen tokenlar daemon tarafından her 10 dk'da bir temizlenir (`tokens.txt` atomic rewrite). `ntcp token --ttl 0` mode'u ezerek tek seferlik kalıcı token üretir.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+## Yapılandırma
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+### Ortam Değişkenleri
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+| Değişken | Varsayılan | Açıklama |
+|---|---|---|
+| `NTCP_PORT` | `2396` | Dinleme / bağlantı portu |
+| `NTCP_BASE` | OS'a göre değişir | Server data dizini |
+| `NTCP_INSECURE` | (boş) | `1` ise TOFU pinning atlanır (yalnız test) |
+| `NTCP_FINGERPRINT` | (boş) | Sunucu sertifikası için SHA-256 pin |
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+### Server Data Dizini (BASE_DIR)
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+| OS | BASE_DIR |
+|---|---|
+| Linux | `/etc/ntcp/` |
+| macOS | `/Library/Application Support/ntcp/` |
+| Windows | `C:\ProgramData\ntcp\` |
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+İçerik: `cert.pem`, `key.pem`, `tokens.txt`, `mode.txt`, `data/` (alınan dosyalar).
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## Wire Protokolü
 
-## License
-For open source projects, say how it is licensed.
+| Katman | Detay |
+|---|---|
+| TCP keep-alive | 30 sn |
+| TLS | 1.3 zorunlu, kendinden imzalı sertifika |
+| Magic | `0x4E544634` ("NTF4") |
+| Token | 32 byte random, base64url ile gönderilir |
+| Manifest | `[count u32][name_len u16][name][size u64]…` |
+| Resume reply | her dosya için `FsComplete` / `FsFresh` / `FsPartial` (bitmap) |
+| Chunk header | 20 byte: `file_index u32`, `offset u64`, `length u32`, `crc32c u32` |
+| Blok boyutu | 4 MiB |
+| End marker | `file_index = 0xFFFFFFFF` |
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## Servis Yönetimi
+
+| OS | Mekanizma | Yol |
+|---|---|---|
+| Linux | systemd | `/etc/systemd/system/ntcp.service` |
+| macOS | launchd | `/Library/LaunchDaemons/com.ntcp.daemon.plist` |
+| Windows | sc.exe | service name: `ntcp` |
+
+`sudo ntcp install` her şeyi otomatik yapar; manuel adım gerekmez.
+
+## Kaynak Kod / Geliştirme
+
+```bash
+git clone https://github.com/muslu/nettransfer.git
+cd nettransfer
+go vet .
+go build -o ntcp ntcp.go
+
+# Cross-compile
+GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ntcp-linux-amd64    ntcp.go
+GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o ntcp-darwin-arm64   ntcp.go
+GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ntcp-windows-amd64.exe ntcp.go
+```
+
+Proje tek `ntcp.go` dosyasından oluşur (~1800 satır). `go.mod` boştur (sadece module + go satırı) — dış dependency yok.
+
+## CI / Release
+
+`.github/workflows/release.yml` her `v*` tag push'unda 6 platformu paralel derler ve GitHub Release oluşturur (otomatik changelog ile). Manuel tetikleme `workflow_dispatch` ile mümkün.
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+# → GitHub Actions build + release
+```
+
+## Güvenlik Notları
+
+- Raw token diske **asla** yazılmaz — sadece SHA-256 hash (`tokens.txt`, mode 0600).
+- Token doğrulama constant-time (`subtle.ConstantTimeCompare`), her hash AND'lenir.
+- Self-signed sertifika TOFU ile pinlenir (`~/.ntcp/known_hosts`). İlk bağlantı kabul edilir; sonraki bağlantılarda fingerprint mismatch fail eder.
+- Server tarafında her dosya yolu `safeJoin(base, rel)` ile alıcı klasörüne hapsedilir; `..` ve absolute path reddedilir.
+- Per-IP rate limit (60/dk) ve maksimum eşzamanlı bağlantı (100) flood'a karşı koruma.
+
+## Lisans
+
+MIT — `LICENSE` dosyasını inceleyin.
+
+## Katkı / Destek
+
+Issue ve PR'lar memnuniyetle karşılanır. Repo: `https://github.com/muslu/nettransfer`.

@@ -1,0 +1,28 @@
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+go.work
+go.work.sum
+.env
+
+# Build outputs
+ntcp
+ntcp-*-*
+ntcp-*-*.exe
+dist/
+
+# Local test BASE_DIR
+.ntcp-test/
+
+# IDE / Editor
+.idea/
+.vscode/
+*.swp
+
+# Claude Code local overrides (kept out of public repo)
+.claude/settings.local.json
+.claude/plans/

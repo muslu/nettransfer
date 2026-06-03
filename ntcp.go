@@ -1,0 +1,1795 @@
+// ntcp - secure, resumable, parallel file/dir transfer between two servers.
+//
+// Cross-platform: Linux, macOS, Windows. Single binary, single Go file, stdlib only.
+//
+// Build:
+//   go build -o ntcp ntcp.go
+//   # cross-compile
+//   GOOS=linux   GOARCH=amd64 go build -o ntcp-linux-amd64    ntcp.go
+//   GOOS=darwin  GOARCH=arm64 go build -o ntcp-darwin-arm64   ntcp.go
+//   GOOS=windows GOARCH=amd64 go build -o ntcp-windows-amd64.exe ntcp.go
+//
+// Usage (sender side, the minimum):
+//   ntcp <file_or_dir> <host[:port]> <token>
+//
+// Usage (receiver side, one-time setup):
+//   ntcp install      # installs as service (systemd/launchd/Windows Service)
+//                     # generates and prints the first token
+//   ntcp token        # generate an additional token
+//   ntcp uninstall    # remove service
+//   ntcp daemon       # foreground (called by the service manager)
+//
+// Optional env on the sender (none required):
+//   NTCP_INSECURE=1                skip TOFU pinning (testing only)
+//   NTCP_FINGERPRINT=<hex_sha256>  pin server cert fingerprint explicitly
+//
+// Security:
+//   * TLS 1.3 between client and server (auto-generated self-signed cert on the
+//     server, persisted; client TOFU-pins fingerprints in ~/.ntcp/known_hosts).
+//   * Server stores SHA-256 of each token; raw token never touches disk.
+//   * Constant-time token verification, with per-IP rate limit and a concurrent-
+//     connection cap to keep the daemon safe under flood.
+//
+// Reliability:
+//   * Chunk-level resume via per-file bitmap (.part + .part.bm). On reconnect
+//     only the missing blocks are sent.
+//   * Atomic finalize: data sync + rename + parent dir sync (POSIX).
+//   * Client auto-retries the whole transfer with exponential backoff.
+
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math/big"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// Tunables
+const (
+	DefaultPort         = 2396
+	BlockSize           = 4 << 20 // 4 MiB
+	QueueCap            = 128
+	IOTimeout           = 30 * time.Second
+	KeepAlivePeriod     = 30 * time.Second
+	MaxConcurrentConns  = 100
+	MaxAttemptsPerIPMin = 20
+	MaxFiles            = 1_000_000
+	EndMarker           = uint32(0xFFFFFFFF)
+	WireMagic           = uint32(0x4E544634) // "NTF4"
+	ClientRetries       = 5
+	TokenBytes          = 32 // raw token length in bytes (44 chars base64url)
+	PartExt             = ".emr"
+	BitmapExt           = ".emr.bm"
+	GCInterval          = 10 * time.Minute
+)
+
+// Per-file resume status reported by the server to the client.
+const (
+	FsComplete uint8 = 0 // already present with matching size -> skip
+	FsFresh    uint8 = 1 // not present -> send everything
+	FsPartial  uint8 = 2 // .part + .part.bm exist -> bitmap follows
+)
+
+// ---------------------------------------------------------------------------
+// Logging
+var (
+	logMu sync.Mutex
+)
+
+func logf(format string, args ...any) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	ts := time.Now().Format("2006-01-02 15:04:05.000")
+	fmt.Fprintf(os.Stderr, "%s %s\n", ts, fmt.Sprintf(format, args...))
+}
+func die(format string, args ...any) {
+	logf("error "+format, args...)
+	os.Exit(1)
+}
+
+// ---------------------------------------------------------------------------
+// One BASE_DIR holds everything: cert.pem, key.pem, tokens.txt, data/. The
+// default works for the service install (root-writable); the override env or
+// the optional positional arg lets you run as a regular user during testing.
+func defaultBaseDir() string {
+	if e := os.Getenv("NTCP_BASE"); e != "" {
+		return e
+	}
+	switch runtime.GOOS {
+	case "windows":
+		pd := os.Getenv("ProgramData")
+		if pd == "" {
+			pd = `C:\ProgramData`
+		}
+		return filepath.Join(pd, "ntcp")
+	case "darwin":
+		return "/Library/Application Support/ntcp"
+	default:
+		return "/etc/ntcp"
+	}
+}
+func dataDirFor(base string) string { return filepath.Join(base, "data") }
+
+// ---------------------------------------------------------------------------
+// Token store. Tokens are random 32-byte values, presented as base64url to the
+// user, and persisted as `sha256:<hex>` lines (mode 0600). Comments allowed.
+type TokenStore struct {
+	path    string
+	mu      sync.RWMutex
+	hashes  map[[sha256.Size]byte]struct{}
+	expires map[[sha256.Size]byte]time.Time // zero / absent = no expiry (persistent)
+}
+
+func openTokenStore(path string) (*TokenStore, error) {
+	ts := &TokenStore{
+		path:    path,
+		hashes:  map[[sha256.Size]byte]struct{}{},
+		expires: map[[sha256.Size]byte]time.Time{},
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if e := os.MkdirAll(filepath.Dir(path), 0o700); e != nil {
+				return nil, e
+			}
+			// create empty file with strict perms
+			if f, e := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600); e == nil {
+				f.Close()
+			} else {
+				return nil, e
+			}
+			return ts, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, 0, 4096)
+	chunk := make([]byte, 4096)
+	for {
+		n, err := f.Read(chunk)
+		if n > 0 {
+			buf = append(buf, chunk[:n]...)
+		}
+		if err != nil {
+			break
+		}
+	}
+	for _, line := range strings.Split(string(buf), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Line format (back-compat): "sha256:<hex>" optionally followed by
+		// " expires=<RFC3339>". Anything else after the hash is ignored.
+		const pfx = "sha256:"
+		if !strings.HasPrefix(line, pfx) {
+			continue
+		}
+		rest := strings.TrimPrefix(line, pfx)
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		h, err := hex.DecodeString(fields[0])
+		if err != nil || len(h) != sha256.Size {
+			continue
+		}
+		var k [sha256.Size]byte
+		copy(k[:], h)
+		ts.hashes[k] = struct{}{}
+		for _, kv := range fields[1:] {
+			if strings.HasPrefix(kv, "expires=") {
+				exp, err := time.Parse(time.RFC3339, strings.TrimPrefix(kv, "expires="))
+				if err == nil {
+					ts.expires[k] = exp
+				}
+			}
+		}
+	}
+	return ts, nil
+}
+
+func (ts *TokenStore) Verify(token string) bool {
+	if token == "" {
+		return false
+	}
+	h := sha256.Sum256([]byte(token))
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+	now := time.Now()
+	// 256-bit token => exhaustive search is fine. Walk all hashes and OR the
+	// constant-time match (AND not-expired) into a single byte.
+	var match byte
+	for k := range ts.hashes {
+		cmp := byte(subtle.ConstantTimeCompare(h[:], k[:]))
+		notExpired := byte(1)
+		if exp, ok := ts.expires[k]; ok && now.After(exp) {
+			notExpired = 0
+		}
+		match |= cmp & notExpired
+	}
+	return match == 1
+}
+
+// AppendNew generates a new token, persists its hash (and optional expiry),
+// returns the raw token. ttl <= 0 means persistent (no expiry).
+func (ts *TokenStore) AppendNew(comment string, ttl time.Duration) (string, error) {
+	raw := make([]byte, TokenBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(raw)
+	h := sha256.Sum256([]byte(token))
+	now := time.Now()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.hashes[h] = struct{}{}
+	var expLine string
+	if ttl > 0 {
+		exp := now.Add(ttl)
+		ts.expires[h] = exp
+		expLine = " expires=" + exp.UTC().Format(time.RFC3339)
+	}
+	f, err := os.OpenFile(ts.path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	hdr := fmt.Sprintf("# %s added=%s", comment, now.UTC().Format(time.RFC3339))
+	if ttl > 0 {
+		hdr += fmt.Sprintf(" ttl=%s", ttl)
+	}
+	line := fmt.Sprintf("%s\nsha256:%s%s\n", hdr, hex.EncodeToString(h[:]), expLine)
+	if _, err := f.WriteString(line); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// gcExpired removes expired tokens from memory and atomically rewrites
+// tokens.txt with only the remaining ones. Safe to call from a goroutine.
+func (ts *TokenStore) gcExpired() {
+	ts.mu.Lock()
+	now := time.Now()
+	expired := 0
+	for k, exp := range ts.expires {
+		if now.After(exp) {
+			delete(ts.hashes, k)
+			delete(ts.expires, k)
+			expired++
+		}
+	}
+	if expired == 0 {
+		ts.mu.Unlock()
+		return
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# ntcp tokens - regenerated after GC at %s\n",
+		now.UTC().Format(time.RFC3339))
+	for k := range ts.hashes {
+		fmt.Fprintf(&sb, "sha256:%s", hex.EncodeToString(k[:]))
+		if exp, ok := ts.expires[k]; ok {
+			fmt.Fprintf(&sb, " expires=%s", exp.UTC().Format(time.RFC3339))
+		}
+		sb.WriteByte('\n')
+	}
+	ts.mu.Unlock()
+
+	tmp := ts.path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(sb.String()), 0o600); err != nil {
+		logf("gc rewrite: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, ts.path); err != nil {
+		logf("gc rename: %v", err)
+		return
+	}
+	logf("gc removed %d expired tokens", expired)
+}
+
+// ---------------------------------------------------------------------------
+// TLS: self-signed cert generation + TOFU pinning.
+
+func generateSelfSigned() (certPEM, keyPEM []byte, err error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	tmpl := x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "ntcp-server"},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return
+}
+
+func ensureServerCert(baseDir string) (tls.Certificate, error) {
+	certPath := filepath.Join(baseDir, "cert.pem")
+	keyPath := filepath.Join(baseDir, "key.pem")
+	if _, err := os.Stat(certPath); errors.Is(err, os.ErrNotExist) {
+		_ = os.MkdirAll(baseDir, 0o700)
+		c, k, e := generateSelfSigned()
+		if e != nil {
+			return tls.Certificate{}, e
+		}
+		if err := os.WriteFile(certPath, c, 0o644); err != nil {
+			return tls.Certificate{}, err
+		}
+		if err := os.WriteFile(keyPath, k, 0o600); err != nil {
+			return tls.Certificate{}, err
+		}
+		logf("generated self-signed cert %s", certPath)
+	}
+	return tls.LoadX509KeyPair(certPath, keyPath)
+}
+
+func userHome() string {
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return "."
+}
+func knownHostsPath() string { return filepath.Join(userHome(), ".ntcp", "known_hosts") }
+
+// verifyTOFU checks the cert fingerprint against pinning rules.
+func verifyTOFU(host string, port int, leaf *x509.Certificate) error {
+	if os.Getenv("NTCP_INSECURE") == "1" {
+		return nil
+	}
+	sum := sha256.Sum256(leaf.Raw)
+	fp := hex.EncodeToString(sum[:])
+	if pin := os.Getenv("NTCP_FINGERPRINT"); pin != "" {
+		if strings.EqualFold(pin, fp) {
+			return nil
+		}
+		return fmt.Errorf("fingerprint mismatch: expected %s got %s", pin, fp)
+	}
+	khPath := knownHostsPath()
+	_ = os.MkdirAll(filepath.Dir(khPath), 0o700)
+	key := fmt.Sprintf("%s:%d", host, port)
+	if data, err := os.ReadFile(khPath); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			sp := strings.IndexByte(line, ' ')
+			if sp < 0 {
+				continue
+			}
+			if line[:sp] == key {
+				have := strings.TrimSpace(line[sp+1:])
+				if strings.EqualFold(have, fp) {
+					return nil
+				}
+				return fmt.Errorf("known_hosts mismatch for %s: stored=%s got=%s "+
+					"(remove the line from %s to re-trust)", key, have, fp, khPath)
+			}
+		}
+	}
+	f, err := os.OpenFile(khPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := fmt.Fprintf(f, "%s %s\n", key, fp); err != nil {
+		return err
+	}
+	logf("TOFU pinned %s -> %s", key, fp)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Wire helpers (over net.Conn / *tls.Conn).
+func writeAll(c net.Conn, buf []byte) error {
+	for len(buf) > 0 {
+		n, err := c.Write(buf)
+		if err != nil {
+			return err
+		}
+		buf = buf[n:]
+	}
+	return nil
+}
+func readAll(c net.Conn, buf []byte) error {
+	for len(buf) > 0 {
+		n, err := c.Read(buf)
+		if n > 0 {
+			buf = buf[n:]
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrUnexpectedEOF
+		}
+	}
+	return nil
+}
+func writeU32(c net.Conn, v uint32) error {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	return writeAll(c, b[:])
+}
+func readU32(c net.Conn) (uint32, error) {
+	var b [4]byte
+	if err := readAll(c, b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint32(b[:]), nil
+}
+func writeU64(c net.Conn, v uint64) error {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	return writeAll(c, b[:])
+}
+func readU64(c net.Conn) (uint64, error) {
+	var b [8]byte
+	if err := readAll(c, b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint64(b[:]), nil
+}
+func writeStr(c net.Conn, s string) error {
+	if len(s) > 0xFFFF {
+		return errors.New("string too long")
+	}
+	var b [2]byte
+	binary.BigEndian.PutUint16(b[:], uint16(len(s)))
+	if err := writeAll(c, b[:]); err != nil {
+		return err
+	}
+	return writeAll(c, []byte(s))
+}
+func readStr(c net.Conn, max int) (string, error) {
+	var b [2]byte
+	if err := readAll(c, b[:]); err != nil {
+		return "", err
+	}
+	n := int(binary.BigEndian.Uint16(b[:]))
+	if n > max {
+		return "", fmt.Errorf("string too long: %d", n)
+	}
+	if n == 0 {
+		return "", nil
+	}
+	buf := make([]byte, n)
+	if err := readAll(c, buf); err != nil {
+		return "", err
+	}
+	return string(buf), nil
+}
+
+// ChunkHeader on the wire (20 bytes, big-endian):
+//
+//	u32 file_index    (EndMarker terminates the stream)
+//	u64 offset        (byte offset within the file)
+//	u32 length        (byte length of this block; 0 for EndMarker)
+//	u32 crc32c        (Castagnoli CRC-32C of the plaintext block; 0 for EndMarker)
+const chunkHeaderSize = 20
+
+var crcTable = crc32.MakeTable(crc32.Castagnoli)
+
+func crc32c(b []byte) uint32 { return crc32.Checksum(b, crcTable) }
+
+type ChunkHeader struct {
+	FileIndex uint32
+	Offset    uint64
+	Length    uint32
+	CRC       uint32
+}
+
+func (h ChunkHeader) marshal(b []byte) {
+	binary.BigEndian.PutUint32(b[0:], h.FileIndex)
+	binary.BigEndian.PutUint64(b[4:], h.Offset)
+	binary.BigEndian.PutUint32(b[12:], h.Length)
+	binary.BigEndian.PutUint32(b[16:], h.CRC)
+}
+func unmarshalHeader(b []byte) ChunkHeader {
+	return ChunkHeader{
+		FileIndex: binary.BigEndian.Uint32(b[0:]),
+		Offset:    binary.BigEndian.Uint64(b[4:]),
+		Length:    binary.BigEndian.Uint32(b[12:]),
+		CRC:       binary.BigEndian.Uint32(b[16:]),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap (one bit per BlockSize block).
+type Bitmap struct {
+	bits []byte
+	n    uint64
+}
+
+func newBitmap(blocks uint64) *Bitmap {
+	return &Bitmap{bits: make([]byte, (blocks+7)/8), n: blocks}
+}
+func (bm *Bitmap) Set(i uint64)      { bm.bits[i>>3] |= 1 << (i & 7) }
+func (bm *Bitmap) Get(i uint64) bool { return bm.bits[i>>3]>>(i&7)&1 == 1 }
+func (bm *Bitmap) All() bool {
+	if bm.n == 0 {
+		return true
+	}
+	full := bm.n / 8
+	for i := uint64(0); i < full; i++ {
+		if bm.bits[i] != 0xFF {
+			return false
+		}
+	}
+	tail := uint8(bm.n & 7)
+	if tail != 0 {
+		mask := uint8((1 << tail) - 1)
+		if bm.bits[full]&mask != mask {
+			return false
+		}
+	}
+	return true
+}
+func (bm *Bitmap) Save(path string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, bm.bits, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+func loadBitmap(path string, blocks uint64) (*Bitmap, error) {
+	bits, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	want := (blocks + 7) / 8
+	if uint64(len(bits)) != want {
+		return nil, fmt.Errorf("bitmap size %d, want %d", len(bits), want)
+	}
+	return &Bitmap{bits: bits, n: blocks}, nil
+}
+func numBlocks(size uint64) uint64 {
+	if size == 0 {
+		return 0
+	}
+	return (size + BlockSize - 1) / BlockSize
+}
+
+// ---------------------------------------------------------------------------
+// Path confinement under base.
+func safeJoin(base, rel string) (string, error) {
+	if filepath.IsAbs(rel) || strings.Contains(rel, "..") {
+		return "", errors.New("unsafe path")
+	}
+	target := filepath.Join(base, rel)
+	nbase := filepath.Clean(base) + string(filepath.Separator)
+	if !strings.HasPrefix(target+string(filepath.Separator), nbase) {
+		return "", errors.New("escapes base")
+	}
+	return target, nil
+}
+
+// fsyncDir is a best-effort POSIX dir sync; no-op on Windows.
+func fsyncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+// ---------------------------------------------------------------------------
+// Server connection state limits.
+type rateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+func newRateLimiter() *rateLimiter { return &rateLimiter{hits: map[string][]time.Time{}} }
+func (rl *rateLimiter) allow(ip string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	now := time.Now()
+	dq := rl.hits[ip]
+	cut := 0
+	for cut < len(dq) && now.Sub(dq[cut]) > time.Minute {
+		cut++
+	}
+	dq = dq[cut:]
+	if len(dq) >= MaxAttemptsPerIPMin {
+		rl.hits[ip] = dq
+		return false
+	}
+	rl.hits[ip] = append(dq, now)
+	return true
+}
+
+var activeConns int64
+
+// ===========================================================================
+// SERVER
+// ===========================================================================
+
+type pendingFile struct {
+	partPath  string
+	finalPath string
+	bmPath    string
+	f         *os.File
+	expSize   uint64
+	bm        *Bitmap
+	bmMu      sync.Mutex
+	opsCount  int32
+	finalized bool
+}
+
+func (p *pendingFile) Close() {
+	if p.f != nil {
+		p.f.Close()
+		p.f = nil
+	}
+}
+
+// finalize: fdatasync, rename, fsync parent dir, drop the bitmap.
+func (p *pendingFile) finalize() error {
+	if !p.bm.All() {
+		return errors.New("not all blocks present")
+	}
+	if p.f != nil {
+		if err := p.f.Sync(); err != nil {
+			return err
+		}
+		p.f.Close()
+		p.f = nil
+	}
+	parent := filepath.Dir(p.finalPath)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(p.partPath, p.finalPath); err != nil {
+		return err
+	}
+	_ = os.Remove(p.bmPath)
+	_ = fsyncDir(parent)
+	p.finalized = true
+	return nil
+}
+
+func runServer(baseDir string) {
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		die("mkdir %s: %v", baseDir, err)
+	}
+	dataDir := dataDirFor(baseDir)
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		die("mkdir %s: %v", dataDir, err)
+	}
+	ts, err := openTokenStore(filepath.Join(baseDir, "tokens.txt"))
+	if err != nil {
+		die("tokens: %v", err)
+	}
+	// Periodic GC of expired tokens (no-op if no TTL tokens present).
+	ts.gcExpired()
+	go func() {
+		t := time.NewTicker(GCInterval)
+		defer t.Stop()
+		for range t.C {
+			ts.gcExpired()
+		}
+	}()
+	cert, err := ensureServerCert(baseDir)
+	if err != nil {
+		die("cert: %v", err)
+	}
+	port := DefaultPort
+	if p := os.Getenv("NTCP_PORT"); p != "" {
+		if n, err := strconv.Atoi(p); err == nil {
+			port = n
+		}
+	}
+	cfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+	}
+	addr := fmt.Sprintf(":%d", port)
+	ln, err := tls.Listen("tcp", addr, cfg)
+	if err != nil {
+		die("listen %s: %v", addr, err)
+	}
+	logf("ntcp daemon port=%d base=%s data=%s", port, baseDir, dataDir)
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	go func() { <-stop; ln.Close() }()
+
+	rl := newRateLimiter()
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				logf("daemon stopped")
+				return
+			}
+			logf("accept: %v", err)
+			continue
+		}
+		ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		if !rl.allow(ip) {
+			logf("rate_limited ip=%s", ip)
+			conn.Close()
+			continue
+		}
+		if atomic.LoadInt64(&activeConns) >= MaxConcurrentConns {
+			logf("conn_limited ip=%s", ip)
+			conn.Close()
+			continue
+		}
+		atomic.AddInt64(&activeConns, 1)
+		// tune underlying TCP if possible (TLS Conn wraps *net.TCPConn).
+		if tlsConn, ok := conn.(*tls.Conn); ok {
+			if tcp, ok := tlsConn.NetConn().(*net.TCPConn); ok {
+				tcp.SetNoDelay(true)
+				tcp.SetKeepAlive(true)
+				tcp.SetKeepAlivePeriod(KeepAlivePeriod)
+				tcp.SetReadBuffer(2 << 20)
+				tcp.SetWriteBuffer(2 << 20)
+			}
+		}
+		go func(c net.Conn) {
+			defer atomic.AddInt64(&activeConns, -1)
+			defer c.Close()
+			handleConn(c, ts, dataDir, ip)
+		}(conn)
+	}
+}
+
+func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
+	c.SetDeadline(time.Now().Add(IOTimeout))
+
+	// TLS handshake (already done by tls.Listen's Accept; force it now to surface errors).
+	if tc, ok := c.(*tls.Conn); ok {
+		if err := tc.HandshakeContext(context.Background()); err != nil {
+			logf("tls_handshake ip=%s: %v", peer, err)
+			return
+		}
+	}
+
+	magic, err := readU32(c)
+	if err != nil || magic != WireMagic {
+		logf("bad_magic ip=%s", peer)
+		return
+	}
+	token, err := readStr(c, 4096)
+	if err != nil {
+		return
+	}
+	if !ts.Verify(token) {
+		logf("auth_failed ip=%s", peer)
+		writeAll(c, []byte{1})
+		return
+	}
+	if err := writeAll(c, []byte{0}); err != nil {
+		return
+	}
+	logf("auth_ok ip=%s", peer)
+
+	// Manifest
+	nfiles, err := readU32(c)
+	if err != nil || nfiles > MaxFiles {
+		return
+	}
+	type entry struct {
+		rel    string
+		size   uint64
+		target string
+	}
+	entries := make([]entry, nfiles)
+	for i := uint32(0); i < nfiles; i++ {
+		rel, err := readStr(c, 4096)
+		if err != nil {
+			return
+		}
+		size, err := readU64(c)
+		if err != nil {
+			return
+		}
+		target, err := safeJoin(dataDir, rel)
+		if err != nil {
+			logf("rejected_path rel=%s ip=%s", rel, peer)
+			return
+		}
+		entries[i] = entry{rel, size, target}
+	}
+
+	// Per-file resume reply + open .part for the ones we still need.
+	dsts := make([]*pendingFile, nfiles)
+	for i, e := range entries {
+		// already complete?
+		if st, err := os.Stat(e.target); err == nil && st.Size() == int64(e.size) {
+			if err := writeAll(c, []byte{FsComplete}); err != nil {
+				return
+			}
+			continue
+		}
+		_ = os.MkdirAll(filepath.Dir(e.target), 0o755)
+		pf := &pendingFile{
+			partPath:  e.target + PartExt,
+			finalPath: e.target,
+			bmPath:    e.target + BitmapExt,
+			expSize:   e.size,
+		}
+		nb := numBlocks(e.size)
+		havePartial := false
+		if _, err := os.Stat(pf.partPath); err == nil {
+			if bm, err := loadBitmap(pf.bmPath, nb); err == nil {
+				pf.bm = bm
+				havePartial = true
+			}
+		}
+		if !havePartial {
+			_ = os.Remove(pf.partPath)
+			_ = os.Remove(pf.bmPath)
+			pf.bm = newBitmap(nb)
+		}
+		f, err := os.OpenFile(pf.partPath, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			logf("open_part %s: %v", pf.partPath, err)
+			return
+		}
+		// Reserve full size so concurrent writes don't fragment the file.
+		if !havePartial && e.size > 0 {
+			_ = f.Truncate(int64(e.size))
+		}
+		pf.f = f
+		dsts[i] = pf
+		status := byte(FsFresh)
+		if havePartial {
+			status = FsPartial
+		}
+		if err := writeAll(c, []byte{status}); err != nil {
+			return
+		}
+		if status == FsPartial && len(pf.bm.bits) > 0 {
+			if err := writeAll(c, pf.bm.bits); err != nil {
+				return
+			}
+		}
+	}
+
+	// Receive: 1 reader thread + N decoder workers (pwrite parallel-safe).
+	type encChunk struct {
+		hdr  ChunkHeader
+		data []byte
+	}
+	q := make(chan encChunk, QueueCap)
+	var failed atomic.Bool
+	var doneBytes atomic.Uint64
+
+	// Reader pulls framed blocks from the TLS stream.
+	go func() {
+		defer close(q)
+		hb := make([]byte, chunkHeaderSize)
+		for {
+			c.SetReadDeadline(time.Now().Add(IOTimeout))
+			if err := readAll(c, hb); err != nil {
+				failed.Store(true)
+				return
+			}
+			h := unmarshalHeader(hb)
+			if h.FileIndex == EndMarker {
+				return
+			}
+			if h.Length == 0 || h.Length > BlockSize ||
+				h.FileIndex >= nfiles || dsts[h.FileIndex] == nil {
+				logf("bad_header ip=%s", peer)
+				failed.Store(true)
+				return
+			}
+			data := make([]byte, h.Length)
+			if err := readAll(c, data); err != nil {
+				failed.Store(true)
+				return
+			}
+			q <- encChunk{hdr: h, data: data}
+		}
+	}()
+
+	// Decoder pool.
+	nwork := runtime.NumCPU()
+	if nwork > 16 {
+		nwork = 16
+	}
+	var wg sync.WaitGroup
+	for w := 0; w < nwork; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ec := range q {
+				if failed.Load() {
+					continue // drain
+				}
+				if crc32c(ec.data) != ec.hdr.CRC {
+					logf("crc_mismatch ip=%s file=%d off=%d", peer, ec.hdr.FileIndex, ec.hdr.Offset)
+					failed.Store(true)
+					continue
+				}
+				pf := dsts[ec.hdr.FileIndex]
+				if _, err := pf.f.WriteAt(ec.data, int64(ec.hdr.Offset)); err != nil {
+					logf("write %s: %v", pf.partPath, err)
+					failed.Store(true)
+					continue
+				}
+				blockIdx := ec.hdr.Offset / BlockSize
+				pf.bmMu.Lock()
+				pf.bm.Set(blockIdx)
+				n := atomic.AddInt32(&pf.opsCount, 1)
+				if n%32 == 0 || blockIdx+1 == pf.bm.n {
+					_ = pf.bm.Save(pf.bmPath)
+				}
+				pf.bmMu.Unlock()
+				doneBytes.Add(uint64(len(ec.data)))
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Persist any pending bitmaps and finalize completed files.
+	ok := !failed.Load()
+	finalized := 0
+	for _, pf := range dsts {
+		if pf == nil {
+			continue
+		}
+		pf.bmMu.Lock()
+		_ = pf.bm.Save(pf.bmPath)
+		complete := pf.bm.All()
+		pf.bmMu.Unlock()
+		if complete {
+			if err := pf.finalize(); err != nil {
+				logf("finalize %s: %v", pf.finalPath, err)
+				ok = false
+			} else {
+				finalized++
+			}
+		} else {
+			pf.Close() // keep .part + .part.bm for the next attempt
+		}
+	}
+	status := byte(0)
+	if !ok {
+		status = 1
+	}
+	c.SetWriteDeadline(time.Now().Add(IOTimeout))
+	writeAll(c, []byte{status})
+	if ok {
+		logf("ok ip=%s finalized=%d total=%d bytes=%d",
+			peer, finalized, nfiles, doneBytes.Load())
+	} else {
+		logf("partial ip=%s bytes=%d", peer, doneBytes.Load())
+	}
+}
+
+// ===========================================================================
+// CLIENT
+// ===========================================================================
+
+type localFile struct {
+	abs  string
+	rel  string
+	size uint64
+}
+
+func buildManifest(local, dest string) ([]localFile, error) {
+	st, err := os.Stat(local)
+	if err != nil {
+		return nil, err
+	}
+	destIsDir := dest == "" || strings.HasSuffix(dest, "/")
+	d := strings.TrimRight(dest, "/")
+	if !st.IsDir() {
+		name := filepath.Base(local)
+		var rel string
+		switch {
+		case destIsDir && d == "":
+			rel = name
+		case destIsDir:
+			rel = d + "/" + name
+		default:
+			rel = d
+		}
+		return []localFile{{abs: local, rel: rel, size: uint64(st.Size())}}, nil
+	}
+	root := filepath.Clean(local)
+	top := filepath.Base(root)
+	prefix := top
+	if d != "" {
+		prefix = d + "/" + top
+	}
+	var files []localFile
+	err = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.IsDir() || !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		files = append(files, localFile{abs: p, rel: prefix + "/" + rel, size: uint64(info.Size())})
+		return nil
+	})
+	return files, err
+}
+
+type resumeInfo struct {
+	status uint8
+	have   *Bitmap // valid when status == FsPartial
+}
+
+func runTransfer(host string, port int, token, local string) {
+	files, err := buildManifest(local, "")
+	if err != nil {
+		die("manifest: %v", err)
+	}
+	var totalBytes uint64
+	for _, f := range files {
+		totalBytes += f.size
+	}
+	logf("transfer files=%d size=%dMiB -> %s:%d",
+		len(files), totalBytes/(1<<20), host, port)
+
+	backoff := 500 * time.Millisecond
+	for attempt := 1; attempt <= ClientRetries; attempt++ {
+		err := transferAttempt(host, port, token, files)
+		if err == nil {
+			logf("complete")
+			return
+		}
+		logf("attempt %d/%d failed: %v", attempt, ClientRetries, err)
+		if attempt < ClientRetries {
+			time.Sleep(backoff)
+			if backoff < 30*time.Second {
+				backoff *= 2
+			}
+		}
+	}
+	die("transfer failed after %d attempts", ClientRetries)
+}
+
+func transferAttempt(host string, port int, token string, files []localFile) error {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dialer := &net.Dialer{Timeout: IOTimeout}
+	rawConn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+	if tcp, ok := rawConn.(*net.TCPConn); ok {
+		tcp.SetNoDelay(true)
+		tcp.SetKeepAlive(true)
+		tcp.SetKeepAlivePeriod(KeepAlivePeriod)
+		tcp.SetReadBuffer(2 << 20)
+		tcp.SetWriteBuffer(2 << 20)
+	}
+	cfg := &tls.Config{
+		MinVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true, // we verify the peer manually via TOFU
+		ServerName:         host,
+	}
+	conn := tls.Client(rawConn, cfg)
+	conn.SetDeadline(time.Now().Add(IOTimeout))
+	if err := conn.HandshakeContext(context.Background()); err != nil {
+		conn.Close()
+		return fmt.Errorf("tls: %w", err)
+	}
+	cs := conn.ConnectionState()
+	if len(cs.PeerCertificates) == 0 {
+		conn.Close()
+		return errors.New("no peer cert")
+	}
+	if err := verifyTOFU(host, port, cs.PeerCertificates[0]); err != nil {
+		conn.Close()
+		return err
+	}
+	defer conn.Close()
+
+	if err := writeU32(conn, WireMagic); err != nil {
+		return err
+	}
+	if err := writeStr(conn, token); err != nil {
+		return err
+	}
+	status := make([]byte, 1)
+	if err := readAll(conn, status); err != nil {
+		return err
+	}
+	if status[0] != 0 {
+		return errors.New("token rejected")
+	}
+
+	// Manifest
+	if err := writeU32(conn, uint32(len(files))); err != nil {
+		return err
+	}
+	for _, f := range files {
+		if err := writeStr(conn, f.rel); err != nil {
+			return err
+		}
+		if err := writeU64(conn, f.size); err != nil {
+			return err
+		}
+	}
+	// Resume info per file
+	resume := make([]resumeInfo, len(files))
+	for i, f := range files {
+		st := make([]byte, 1)
+		if err := readAll(conn, st); err != nil {
+			return err
+		}
+		resume[i].status = st[0]
+		if resume[i].status == FsPartial {
+			nb := numBlocks(f.size)
+			bm := newBitmap(nb)
+			if len(bm.bits) > 0 {
+				if err := readAll(conn, bm.bits); err != nil {
+					return err
+				}
+			}
+			resume[i].have = bm
+		}
+	}
+	var pending uint64
+	for i, f := range files {
+		switch resume[i].status {
+		case FsComplete:
+		case FsFresh:
+			pending += f.size
+		case FsPartial:
+			nb := numBlocks(f.size)
+			for b := uint64(0); b < nb; b++ {
+				if resume[i].have.Get(b) {
+					continue
+				}
+				off := b * BlockSize
+				length := uint64(BlockSize)
+				if off+length > f.size {
+					length = f.size - off
+				}
+				pending += length
+			}
+		}
+	}
+
+	type rawChunk struct {
+		fileIdx uint32
+		offset  uint64
+		data    []byte
+	}
+	rawq := make(chan rawChunk, QueueCap)
+	var failed atomic.Bool
+	var done atomic.Uint64
+
+	// Reader: open each file, pread missing blocks.
+	go func() {
+		defer close(rawq)
+		for i, f := range files {
+			if failed.Load() {
+				return
+			}
+			if resume[i].status == FsComplete {
+				continue
+			}
+			fh, err := os.Open(f.abs)
+			if err != nil {
+				logf("open %s: %v", f.abs, err)
+				failed.Store(true)
+				return
+			}
+			nb := numBlocks(f.size)
+			for b := uint64(0); b < nb; b++ {
+				if failed.Load() {
+					fh.Close()
+					return
+				}
+				if resume[i].status == FsPartial && resume[i].have.Get(b) {
+					continue
+				}
+				off := b * BlockSize
+				length := uint64(BlockSize)
+				if off+length > f.size {
+					length = f.size - off
+				}
+				buf := make([]byte, length)
+				if _, err := fh.ReadAt(buf, int64(off)); err != nil {
+					logf("read %s: %v", f.abs, err)
+					failed.Store(true)
+					fh.Close()
+					return
+				}
+				rawq <- rawChunk{fileIdx: uint32(i), offset: off, data: buf}
+			}
+			fh.Close()
+		}
+	}()
+
+	// Sender: single goroutine to preserve TLS framing order.
+	senderDone := make(chan struct{})
+	go func() {
+		defer close(senderDone)
+		hb := make([]byte, chunkHeaderSize)
+		for rc := range rawq {
+			if failed.Load() {
+				continue
+			}
+			h := ChunkHeader{
+				FileIndex: rc.fileIdx,
+				Offset:    rc.offset,
+				Length:    uint32(len(rc.data)),
+				CRC:       crc32c(rc.data),
+			}
+			h.marshal(hb)
+			conn.SetWriteDeadline(time.Now().Add(IOTimeout))
+			if err := writeAll(conn, hb); err != nil {
+				logf("send hdr: %v", err)
+				failed.Store(true)
+				continue
+			}
+			if err := writeAll(conn, rc.data); err != nil {
+				logf("send data: %v", err)
+				failed.Store(true)
+				continue
+			}
+			done.Add(uint64(len(rc.data)))
+		}
+	}()
+
+	// Progress monitor
+	mon := time.NewTicker(200 * time.Millisecond)
+	defer mon.Stop()
+	go func() {
+		for range mon.C {
+			d := done.Load()
+			pct := 100
+			if pending > 0 {
+				pct = int(d * 100 / pending)
+			}
+			fmt.Fprintf(os.Stderr, "\r%d%%  (%d/%d MiB)   ", pct, d/(1<<20), pending/(1<<20))
+			if d >= pending {
+				return
+			}
+		}
+	}()
+
+	<-senderDone
+	fmt.Fprint(os.Stderr, "\r")
+
+	if !failed.Load() {
+		var hb [chunkHeaderSize]byte
+		ChunkHeader{FileIndex: EndMarker}.marshal(hb[:])
+		conn.SetWriteDeadline(time.Now().Add(IOTimeout))
+		if err := writeAll(conn, hb[:]); err != nil {
+			return err
+		}
+	} else {
+		return errors.New("transfer aborted mid-stream")
+	}
+	conn.SetReadDeadline(time.Now().Add(IOTimeout))
+	ack := make([]byte, 1)
+	if err := readAll(conn, ack); err != nil {
+		return err
+	}
+	if ack[0] != 0 {
+		return errors.New("server reported failure")
+	}
+	return nil
+}
+
+// ===========================================================================
+// Service install / uninstall (Linux systemd, macOS launchd, Windows service)
+// ===========================================================================
+
+const serviceName = "ntcp"
+
+func selfPath() string {
+	p, err := os.Executable()
+	if err != nil {
+		die("executable: %v", err)
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		die("abs: %v", err)
+	}
+	return abs
+}
+
+func install() {
+	switch runtime.GOOS {
+	case "linux":
+		installLinux()
+	case "darwin":
+		installDarwin()
+	case "windows":
+		installWindows()
+	default:
+		die("unsupported OS %q", runtime.GOOS)
+	}
+	// Bootstrap a token after the service is installed.
+	base := defaultBaseDir()
+	_ = os.MkdirAll(base, 0o700)
+	ts, err := openTokenStore(filepath.Join(base, "tokens.txt"))
+	if err != nil {
+		die("tokens: %v", err)
+	}
+	mc := loadModeConfig(base)
+	tok, err := ts.AppendNew("auto-generated at install", mc.DefaultTTL)
+	if err != nil {
+		die("token: %v", err)
+	}
+	fmt.Println()
+	fmt.Println("ntcp installed.")
+	fmt.Println("Send a file from any client with:")
+	fmt.Printf("  ntcp <file_or_dir> <this_host[:%d]> %s\n", DefaultPort, tok)
+	if mc.Mode == "ttl" && mc.DefaultTTL > 0 {
+		fmt.Printf("\nToken expires at %s (TTL %s).\n",
+			time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339), mc.DefaultTTL)
+	} else {
+		fmt.Println("\nToken is persistent (no expiry). Run `ntcp init` to switch to TTL mode.")
+	}
+	fmt.Println("Keep that token safe; it is shown only once.")
+}
+
+func uninstall() {
+	switch runtime.GOOS {
+	case "linux":
+		uninstallLinux()
+	case "darwin":
+		uninstallDarwin()
+	case "windows":
+		uninstallWindows()
+	default:
+		die("unsupported OS %q", runtime.GOOS)
+	}
+}
+
+const linuxUnit = `[Unit]
+Description=ntcp transfer daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%s daemon
+Restart=always
+RestartSec=5
+LimitNOFILE=1048576
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+`
+
+func installLinux() {
+	exe := selfPath()
+	// Copy binary to /usr/local/bin if not already there.
+	dst := "/usr/local/bin/ntcp"
+	if exe != dst {
+		if err := copyFile(exe, dst, 0o755); err != nil {
+			die("install binary to %s: %v", dst, err)
+		}
+		exe = dst
+	}
+	unit := fmt.Sprintf(linuxUnit, exe)
+	unitPath := "/etc/systemd/system/ntcp.service"
+	if err := os.WriteFile(unitPath, []byte(unit), 0o644); err != nil {
+		die("write unit: %v", err)
+	}
+	mustRun("systemctl", "daemon-reload")
+	mustRun("systemctl", "enable", "--now", "ntcp.service")
+	logf("systemd unit installed and started: %s", unitPath)
+}
+func uninstallLinux() {
+	_ = run("systemctl", "disable", "--now", "ntcp.service")
+	_ = os.Remove("/etc/systemd/system/ntcp.service")
+	_ = run("systemctl", "daemon-reload")
+	logf("systemd unit removed")
+}
+
+const darwinPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.ntcp.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/var/log/ntcp.log</string>
+  <key>StandardErrorPath</key><string>/var/log/ntcp.log</string>
+</dict>
+</plist>
+`
+
+func installDarwin() {
+	exe := selfPath()
+	dst := "/usr/local/bin/ntcp"
+	if exe != dst {
+		if err := copyFile(exe, dst, 0o755); err != nil {
+			die("install binary: %v", err)
+		}
+		exe = dst
+	}
+	plist := fmt.Sprintf(darwinPlist, exe)
+	plistPath := "/Library/LaunchDaemons/com.ntcp.daemon.plist"
+	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+		die("write plist: %v", err)
+	}
+	_ = run("launchctl", "unload", plistPath)
+	mustRun("launchctl", "load", "-w", plistPath)
+	logf("launchd plist installed and loaded: %s", plistPath)
+}
+func uninstallDarwin() {
+	_ = run("launchctl", "unload", "/Library/LaunchDaemons/com.ntcp.daemon.plist")
+	_ = os.Remove("/Library/LaunchDaemons/com.ntcp.daemon.plist")
+	logf("launchd plist removed")
+}
+
+func installWindows() {
+	exe := selfPath()
+	dst := `C:\Program Files\ntcp\ntcp.exe`
+	if exe != dst {
+		_ = os.MkdirAll(filepath.Dir(dst), 0o755)
+		if err := copyFile(exe, dst, 0o755); err != nil {
+			die("install binary: %v", err)
+		}
+		exe = dst
+	}
+	// Idempotent: delete existing service first
+	_ = run("sc.exe", "stop", serviceName)
+	_ = run("sc.exe", "delete", serviceName)
+	mustRun("sc.exe", "create", serviceName,
+		"binPath=", fmt.Sprintf(`"%s" daemon`, exe),
+		"start=", "auto",
+		"DisplayName=", "ntcp transfer daemon")
+	mustRun("sc.exe", "start", serviceName)
+	logf("windows service installed and started: %s", serviceName)
+}
+func uninstallWindows() {
+	_ = run("sc.exe", "stop", serviceName)
+	_ = run("sc.exe", "delete", serviceName)
+	logf("windows service removed")
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+func run(name string, args ...string) error {
+	cmd := exec.Command(name, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+func mustRun(name string, args ...string) {
+	if err := run(name, args...); err != nil {
+		die("%s %s: %v", name, strings.Join(args, " "), err)
+	}
+}
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
+}
+
+// ---------------------------------------------------------------------------
+// Mode config (mode.txt): persistent vs ttl. Drives default behavior of
+// `ntcp token` and `ntcp install`.
+
+type ModeConfig struct {
+	Mode       string        // "persistent" or "ttl"
+	DefaultTTL time.Duration // applies when Mode == "ttl"
+}
+
+func modeConfigPath(base string) string { return filepath.Join(base, "mode.txt") }
+
+func loadModeConfig(base string) ModeConfig {
+	mc := ModeConfig{Mode: "persistent"}
+	data, err := os.ReadFile(modeConfigPath(base))
+	if err != nil {
+		return mc
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "mode":
+			if v == "ttl" || v == "persistent" {
+				mc.Mode = v
+			}
+		case "default_ttl":
+			if d, err := parseDuration(v); err == nil {
+				mc.DefaultTTL = d
+			}
+		}
+	}
+	return mc
+}
+
+func saveModeConfig(base string, mc ModeConfig) error {
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return err
+	}
+	var sb strings.Builder
+	sb.WriteString("# ntcp token mode configuration\n")
+	sb.WriteString("# Re-run `ntcp init` to change.\n")
+	fmt.Fprintf(&sb, "mode=%s\n", mc.Mode)
+	if mc.Mode == "ttl" && mc.DefaultTTL > 0 {
+		fmt.Fprintf(&sb, "default_ttl=%s\n", mc.DefaultTTL)
+	}
+	return os.WriteFile(modeConfigPath(base), []byte(sb.String()), 0o600)
+}
+
+// parseDuration extends time.ParseDuration with a "Nd" days suffix.
+func parseDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, errors.New("empty duration")
+	}
+	if strings.HasSuffix(s, "d") {
+		num := strings.TrimSuffix(s, "d")
+		n, err := strconv.Atoi(num)
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
+}
+
+// readLine reads a single trimmed line from stdin (used by `ntcp init`).
+func readLine() string {
+	var s string
+	fmt.Scanln(&s)
+	return strings.TrimSpace(s)
+}
+
+// ---------------------------------------------------------------------------
+// `ntcp init` — interactive token-mode setup. Writes mode.txt and prints one
+// freshly minted token (persistent or TTL depending on choice).
+func initCmd(base string) {
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		die("mkdir %s: %v", base, err)
+	}
+	fmt.Println("ntcp token modu seçimi:")
+	fmt.Println("  [1] Kalıcı (varsayılan) — token süresiz geçerli, manuel silinene kadar kullanılır")
+	fmt.Println("  [2] Süreli (TTL)        — token belirtilen süre sonunda otomatik geçersiz olur")
+	fmt.Print("Seçim [1-2] (varsayılan 1): ")
+	choice := readLine()
+
+	mc := ModeConfig{Mode: "persistent"}
+	if choice == "2" {
+		mc.Mode = "ttl"
+		fmt.Print("TTL süresi (ör. 1h, 24h, 7d) [24h]: ")
+		s := readLine()
+		if s == "" {
+			s = "24h"
+		}
+		d, err := parseDuration(s)
+		if err != nil {
+			die("ttl parse: %v", err)
+		}
+		mc.DefaultTTL = d
+	}
+	if err := saveModeConfig(base, mc); err != nil {
+		die("mode save: %v", err)
+	}
+	ts, err := openTokenStore(filepath.Join(base, "tokens.txt"))
+	if err != nil {
+		die("tokens: %v", err)
+	}
+	tok, err := ts.AppendNew("init", mc.DefaultTTL)
+	if err != nil {
+		die("token: %v", err)
+	}
+	fmt.Println()
+	fmt.Println("Mod kaydedildi:", modeConfigPath(base))
+	fmt.Println("Yeni token (sadece bir kez gösterilir):")
+	fmt.Println("  " + tok)
+	if mc.Mode == "ttl" {
+		fmt.Printf("Geçerlilik: %s (%s sonra)\n",
+			time.Now().Add(mc.DefaultTTL).UTC().Format(time.RFC3339), mc.DefaultTTL)
+	} else {
+		fmt.Println("Geçerlilik: süresiz (manuel silinene kadar)")
+	}
+	fmt.Println()
+	fmt.Println("Yeni token üretmek için:")
+	if mc.Mode == "ttl" {
+		fmt.Printf("  ntcp token              # varsayılan %s TTL\n", mc.DefaultTTL)
+		fmt.Println("  ntcp token --ttl 30m   # özel TTL")
+		fmt.Println("  ntcp token --ttl 0     # kalıcı (geçersiz kılma)")
+	} else {
+		fmt.Println("  ntcp token             # kalıcı")
+		fmt.Println("  ntcp token --ttl 1h    # süreli (override)")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// `ntcp token [--ttl <duration>] [BASE_DIR]` — generates a token. If --ttl is
+// not given, falls back to mode.txt default_ttl (when mode=ttl), else persistent.
+//   --ttl 0  forces persistent even if mode.txt says ttl
+func tokenCmd(args []string) {
+	base := defaultBaseDir()
+	var ttl time.Duration
+	ttlSet := false
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--ttl":
+			if i+1 >= len(args) {
+				die("--ttl requires a duration (e.g. 1h, 24h, 7d, 0)")
+			}
+			d, err := parseDuration(args[i+1])
+			if err != nil {
+				die("--ttl parse: %v", err)
+			}
+			ttl = d
+			ttlSet = true
+			i++
+		default:
+			if !strings.HasPrefix(args[i], "--") {
+				base = args[i]
+			}
+		}
+	}
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		die("mkdir %s: %v", base, err)
+	}
+	if !ttlSet {
+		mc := loadModeConfig(base)
+		if mc.Mode == "ttl" {
+			ttl = mc.DefaultTTL
+		}
+	}
+	ts, err := openTokenStore(filepath.Join(base, "tokens.txt"))
+	if err != nil {
+		die("tokens: %v", err)
+	}
+	tok, err := ts.AppendNew("manually generated", ttl)
+	if err != nil {
+		die("token: %v", err)
+	}
+	fmt.Println(tok)
+	if ttl > 0 {
+		fmt.Fprintf(os.Stderr, "expires=%s (%s)\n",
+			time.Now().Add(ttl).UTC().Format(time.RFC3339), ttl)
+	}
+}
+
+// ===========================================================================
+// main
+// ===========================================================================
+func usage() {
+	fmt.Fprintf(os.Stderr, `usage:
+  ntcp <local_path> <host[:port]> <token>     # send (the minimum)
+  ntcp install                                # install as service + first token
+  ntcp init [BASE_DIR]                        # set token mode (persistent / ttl)
+  ntcp uninstall                              # remove service
+  ntcp daemon [BASE_DIR]                      # run foreground (service entry)
+  ntcp token [--ttl <duration>] [BASE_DIR]    # generate token (TTL: 1h, 24h, 7d)
+
+env:
+  NTCP_PORT          listen/connect port (default %d)
+  NTCP_BASE          server data dir (default %s)
+  NTCP_INSECURE=1    skip TOFU pinning (testing only)
+  NTCP_FINGERPRINT   pin expected server SHA-256 fingerprint
+`, DefaultPort, defaultBaseDir())
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(1)
+	}
+	switch os.Args[1] {
+	case "install":
+		install()
+		return
+	case "uninstall":
+		uninstall()
+		return
+	case "init":
+		base := defaultBaseDir()
+		if len(os.Args) >= 3 {
+			base = os.Args[2]
+		}
+		initCmd(base)
+		return
+	case "daemon":
+		base := defaultBaseDir()
+		if len(os.Args) >= 3 {
+			base = os.Args[2]
+		}
+		runServer(base)
+		return
+	case "token":
+		tokenCmd(os.Args[2:])
+		return
+	}
+	if len(os.Args) != 4 {
+		usage()
+		os.Exit(1)
+	}
+	local := os.Args[1]
+	hostport := os.Args[2]
+	token := os.Args[3]
+	host, portStr, err := net.SplitHostPort(hostport)
+	if err != nil {
+		host = hostport
+		portStr = ""
+	}
+	port := DefaultPort
+	if portStr != "" {
+		if p, e := strconv.Atoi(portStr); e == nil {
+			port = p
+		}
+	}
+	runTransfer(host, port, token, local)
+}
