@@ -34,7 +34,7 @@ derler ve GitHub Release oluşturur.
 
 | Komut | Açıklama |
 |---|---|
-| `ntcp <local> <host[:2396]> <token>` | Gönder (asgari kullanım) |
+| `ntcp <local> <host[:2396]> <token> [remote-dir]` | Gönder; opsiyonel `remote-dir` server data altında alt yol (relative, `..` yasak) |
 | `ntcp install` | Servis kur + ilk token üret |
 | `ntcp init [BASE_DIR]` | Token modu seç (kalıcı / süreli TTL) |
 | `ntcp token [--ttl 1h] [BASE_DIR]` | Yeni token üret |
@@ -101,6 +101,16 @@ Token israfını önlemek için:
 4. Her batch sonu **`MEMORY.md`'ye yeni satır** + ayrıntı dosyası ekle.
 5. Yeni kural eklerken **önce burada var mı kontrol et**; tekrar yasak.
 6. Memory dosyasını silerken `MEMORY.md` indexinden de pointer'ı kaldır.
+
+## Wire Protokolü Versiyon
+
+| Versiyon | Magic | Manifest entry |
+|---|---|---|
+| v0.1.x | `NTF4` (`0x4E544634`) | `rel u16len+str`, `size u64` |
+| **v0.2.x** | **`NTF5`** (`0x4E544635`) | `rel u16len+str`, `size u64`, **`mtime_ns u64`** |
+
+Geriye uyumsuz. v0.1 client ↔ v0.2 server (veya tersi) `bad_magic` ile reddedilir.
+Yeni alan: server `size+mtime` ile içerik değişikliğini tespit eder; finalize sırasında client mtime'ı `Chtimes` ile geri yazar.
 
 ## Mutlak Kurallar
 

@@ -59,11 +59,18 @@ sudo ntcp init
 
 ```bash
 ntcp /yol/dosya 1.2.3.4 <token>
-# veya port belirterek
+# port belirterek
 ntcp /yol/klasor 1.2.3.4:2396 <token>
+# sunucudaki alt klasöre yaz
+ntcp /yol/build/ 1.2.3.4 <token> releases/2026-06-03/
+# tek dosyayı yeniden adlandırarak yaz
+ntcp /yol/index.css 1.2.3.4 <token> css/main.css
 ```
 
-Bir klasör verilirse içeriği yinelemeli olarak kopyalanır. Aynı komut tekrar çalıştırılırsa kesilen transfer kaldığı yerden devam eder.
+- Bir klasör verilirse içeriği yinelemeli olarak kopyalanır.
+- Aynı komut tekrar çalıştırılırsa kesilen transfer kaldığı yerden devam eder.
+- 4. opsiyonel `remote-dir` argümanı sunucudaki data dizini altında alt yol seçer; `..` ve absolute path reddedilir (sandbox).
+- Dosya **boyutu aynı ama içeriği değiştiyse** (örn. CSS'de inline edit), server mtime farkını tespit edip yeniden gönderir.
 
 ## Komutlar
 

@@ -83,7 +83,7 @@ const (
 	MaxAttemptsPerIPMin = 20
 	MaxFiles            = 1_000_000
 	EndMarker           = uint32(0xFFFFFFFF)
-	WireMagic           = uint32(0x4E544634) // "NTF4"
+	WireMagic           = uint32(0x4E544635) // "NTF5" — v0.2.0: manifest carries mtime_ns; server checks size+mtime
 	ClientRetries       = 5
 	TokenBytes          = 32 // raw token length in bytes (44 chars base64url)
 	PartExt             = ".emr"
@@ -655,6 +655,7 @@ type pendingFile struct {
 	bmPath    string
 	f         *os.File
 	expSize   uint64
+	mtimeNs   uint64 // restored on finalize so subsequent transfers can skip
 	bm        *Bitmap
 	bmMu      sync.Mutex
 	opsCount  int32
@@ -688,6 +689,10 @@ func (p *pendingFile) finalize() error {
 		return err
 	}
 	_ = os.Remove(p.bmPath)
+	if p.mtimeNs != 0 {
+		t := time.Unix(0, int64(p.mtimeNs))
+		_ = os.Chtimes(p.finalPath, t, t)
+	}
 	_ = fsyncDir(parent)
 	p.finalized = true
 	return nil
@@ -816,9 +821,10 @@ func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
 		return
 	}
 	type entry struct {
-		rel    string
-		size   uint64
-		target string
+		rel     string
+		size    uint64
+		mtimeNs uint64
+		target  string
 	}
 	entries := make([]entry, nfiles)
 	for i := uint32(0); i < nfiles; i++ {
@@ -830,23 +836,37 @@ func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
 		if err != nil {
 			return
 		}
+		mtimeNs, err := readU64(c)
+		if err != nil {
+			return
+		}
 		target, err := safeJoin(dataDir, rel)
 		if err != nil {
 			logf("rejected_path rel=%s ip=%s", rel, peer)
 			return
 		}
-		entries[i] = entry{rel, size, target}
+		entries[i] = entry{rel, size, mtimeNs, target}
 	}
 
 	// Per-file resume reply + open .part for the ones we still need.
 	dsts := make([]*pendingFile, nfiles)
 	for i, e := range entries {
-		// already complete?
-		if st, err := os.Stat(e.target); err == nil && st.Size() == int64(e.size) {
-			if err := writeAll(c, []byte{FsComplete}); err != nil {
-				return
+		// Skip only if size AND mtime match. Same size with different mtime
+		// (e.g. CSS file edited in place) re-transfers the file.
+		if st, err := os.Stat(e.target); err == nil {
+			sameSize := st.Size() == int64(e.size)
+			sameMtime := uint64(st.ModTime().UnixNano()) == e.mtimeNs
+			if sameSize && sameMtime {
+				if err := writeAll(c, []byte{FsComplete}); err != nil {
+					return
+				}
+				continue
 			}
-			continue
+			// Drop stale full copy and any leftover resume artifacts so a
+			// fresh transfer starts cleanly.
+			_ = os.Remove(e.target)
+			_ = os.Remove(e.target + PartExt)
+			_ = os.Remove(e.target + BitmapExt)
 		}
 		_ = os.MkdirAll(filepath.Dir(e.target), 0o755)
 		pf := &pendingFile{
@@ -854,6 +874,7 @@ func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
 			finalPath: e.target,
 			bmPath:    e.target + BitmapExt,
 			expSize:   e.size,
+			mtimeNs:   e.mtimeNs,
 		}
 		nb := numBlocks(e.size)
 		havePartial := false
@@ -1011,9 +1032,10 @@ func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
 // ===========================================================================
 
 type localFile struct {
-	abs  string
-	rel  string
-	size uint64
+	abs     string
+	rel     string
+	size    uint64
+	mtimeNs uint64 // source mtime in Unix nanoseconds; server uses it to detect content drift
 }
 
 func buildManifest(local, dest string) ([]localFile, error) {
@@ -1034,7 +1056,12 @@ func buildManifest(local, dest string) ([]localFile, error) {
 		default:
 			rel = d
 		}
-		return []localFile{{abs: local, rel: rel, size: uint64(st.Size())}}, nil
+		return []localFile{{
+			abs:     local,
+			rel:     rel,
+			size:    uint64(st.Size()),
+			mtimeNs: uint64(st.ModTime().UnixNano()),
+		}}, nil
 	}
 	root := filepath.Clean(local)
 	top := filepath.Base(root)
@@ -1052,7 +1079,12 @@ func buildManifest(local, dest string) ([]localFile, error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
-		files = append(files, localFile{abs: p, rel: prefix + "/" + rel, size: uint64(info.Size())})
+		files = append(files, localFile{
+			abs:     p,
+			rel:     prefix + "/" + rel,
+			size:    uint64(info.Size()),
+			mtimeNs: uint64(info.ModTime().UnixNano()),
+		})
 		return nil
 	})
 	return files, err
@@ -1063,8 +1095,8 @@ type resumeInfo struct {
 	have   *Bitmap // valid when status == FsPartial
 }
 
-func runTransfer(host string, port int, token, local string) {
-	files, err := buildManifest(local, "")
+func runTransfer(host string, port int, token, local, dest string) {
+	files, err := buildManifest(local, dest)
 	if err != nil {
 		die("manifest: %v", err)
 	}
@@ -1152,6 +1184,9 @@ func transferAttempt(host string, port int, token string, files []localFile) err
 			return err
 		}
 		if err := writeU64(conn, f.size); err != nil {
+			return err
+		}
+		if err := writeU64(conn, f.mtimeNs); err != nil {
 			return err
 		}
 	}
@@ -1729,12 +1764,22 @@ func tokenCmd(args []string) {
 // ===========================================================================
 func usage() {
 	fmt.Fprintf(os.Stderr, `usage:
-  ntcp <local_path> <host[:port]> <token>     # send (the minimum)
-  ntcp install                                # install as service + first token
-  ntcp init [BASE_DIR]                        # set token mode (persistent / ttl)
-  ntcp uninstall                              # remove service
-  ntcp daemon [BASE_DIR]                      # run foreground (service entry)
-  ntcp token [--ttl <duration>] [BASE_DIR]    # generate token (TTL: 1h, 24h, 7d)
+  ntcp <local> <host[:port]> <token> [remote-dir]   # send file or directory
+  ntcp install                                       # install as service + first token
+  ntcp init [BASE_DIR]                               # set token mode (persistent / ttl)
+  ntcp uninstall                                     # remove service
+  ntcp daemon [BASE_DIR]                             # run foreground (service entry)
+  ntcp token [--ttl <duration>] [BASE_DIR]           # generate token (TTL: 1h, 24h, 7d)
+
+remote-dir:
+  Optional relative path under the server data dir. Must NOT be absolute and
+  must NOT contain "..". Examples:
+    ntcp ./site.tar 1.2.3.4 TOKEN
+        -> writes <server data>/site.tar
+    ntcp ./build/ 1.2.3.4 TOKEN releases/2026-06-03/
+        -> writes <server data>/releases/2026-06-03/build/<files>
+    ntcp ./index.css 1.2.3.4 TOKEN css/main.css
+        -> writes <server data>/css/main.css (renames the file)
 
 env:
   NTCP_PORT          listen/connect port (default %d)
@@ -1774,13 +1819,20 @@ func main() {
 		tokenCmd(os.Args[2:])
 		return
 	}
-	if len(os.Args) != 4 {
+	if len(os.Args) < 4 || len(os.Args) > 5 {
 		usage()
 		os.Exit(1)
 	}
 	local := os.Args[1]
 	hostport := os.Args[2]
 	token := os.Args[3]
+	dest := ""
+	if len(os.Args) == 5 {
+		dest = os.Args[4]
+		if strings.HasPrefix(dest, "/") || strings.Contains(dest, "..") {
+			die("remote-dir must be relative and must not contain '..': %q", dest)
+		}
+	}
 	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
 		host = hostport
@@ -1792,5 +1844,5 @@ func main() {
 			port = p
 		}
 	}
-	runTransfer(host, port, token, local)
+	runTransfer(host, port, token, local, dest)
 }
