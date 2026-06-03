@@ -158,8 +158,9 @@ func cRed(s string) string    { return paint(ansiRed, s) }
 func cGreen(s string) string  { return paint(ansiGreen, s) }
 func cYellow(s string) string { return paint(ansiYellow, s) }
 func cBlue(s string) string   { return paint(ansiBlue, s) }
-func cCyan(s string) string   { return paint(ansiCyan, s) }
-func cBCyan(s string) string  { return paint(ansiBrightCy, s) }
+func cCyan(s string) string    { return paint(ansiCyan, s) }
+func cBCyan(s string) string   { return paint(ansiBrightCy, s) }
+func cMagenta(s string) string { return paint(ansiMagenta, s) }
 
 // banner prints the ntcp logo + tagline. Tagline is appended only when there
 // is room (TTY); piped output gets a single plain line for grep-ability.
@@ -751,13 +752,19 @@ func numBlocks(size uint64) uint64 {
 }
 
 // ---------------------------------------------------------------------------
-// Path confinement under base.
-func safeJoin(base, rel string) (string, error) {
-	if filepath.IsAbs(rel) || strings.Contains(rel, "..") {
-		return "", errors.New("unsafe path")
+// Path resolution. Relative manifest paths are joined under dataDir (sandbox);
+// absolute paths are accepted as-is so a sender can write to any location the
+// daemon's UID can reach. ".." segments are always rejected — even on
+// absolute paths — to keep canonicalisation simple.
+func resolveTarget(dataDir, rel string) (string, error) {
+	if strings.Contains(rel, "..") {
+		return "", errors.New("unsafe path: contains '..'")
 	}
-	target := filepath.Join(base, rel)
-	nbase := filepath.Clean(base) + string(filepath.Separator)
+	if filepath.IsAbs(rel) {
+		return filepath.Clean(rel), nil
+	}
+	target := filepath.Join(dataDir, rel)
+	nbase := filepath.Clean(dataDir) + string(filepath.Separator)
 	if !strings.HasPrefix(target+string(filepath.Separator), nbase) {
 		return "", errors.New("escapes base")
 	}
@@ -1000,7 +1007,7 @@ func handleConn(c net.Conn, ts *TokenStore, dataDir, peer string) {
 		if err != nil {
 			return
 		}
-		target, err := safeJoin(dataDir, rel)
+		target, err := resolveTarget(dataDir, rel)
 		if err != nil {
 			logf("rejected_path rel=%s ip=%s", rel, peer)
 			return
@@ -1198,6 +1205,31 @@ type localFile struct {
 	mtimeNs uint64 // source mtime in Unix nanoseconds; server uses it to detect content drift
 }
 
+// hasTrailingSep returns true when the user-typed local path ended with a
+// path separator. rsync-style semantics: "src/" sends contents only, "src"
+// includes the top dir name in the destination.
+func hasTrailingSep(p string) bool {
+	if p == "" {
+		return false
+	}
+	last := p[len(p)-1]
+	return last == '/' || last == filepath.Separator
+}
+
+// joinRel concatenates a destination prefix with a relative path segment.
+// Either side may be empty; an absolute prefix is kept verbatim (no extra
+// leading slash added by Join semantics).
+func joinRel(prefix, rel string) string {
+	switch {
+	case prefix == "":
+		return rel
+	case rel == "":
+		return prefix
+	default:
+		return strings.TrimRight(prefix, "/") + "/" + rel
+	}
+}
+
 func buildManifest(local, dest string) ([]localFile, error) {
 	st, err := os.Stat(local)
 	if err != nil {
@@ -1212,9 +1244,9 @@ func buildManifest(local, dest string) ([]localFile, error) {
 		case destIsDir && d == "":
 			rel = name
 		case destIsDir:
-			rel = d + "/" + name
+			rel = joinRel(d, name)
 		default:
-			rel = d
+			rel = d // dest is treated as the full target path (rename)
 		}
 		return []localFile{{
 			abs:     local,
@@ -1223,12 +1255,23 @@ func buildManifest(local, dest string) ([]localFile, error) {
 			mtimeNs: uint64(st.ModTime().UnixNano()),
 		}}, nil
 	}
+
 	root := filepath.Clean(local)
 	top := filepath.Base(root)
-	prefix := top
-	if d != "" {
-		prefix = d + "/" + top
+	// rsync-style: "src/" sends contents only; "src" includes the top dir
+	// name in the destination layout.
+	includeTop := !hasTrailingSep(local)
+
+	var prefix string
+	switch {
+	case includeTop && d == "":
+		prefix = top
+	case includeTop:
+		prefix = joinRel(d, top)
+	default:
+		prefix = d
 	}
+
 	var files []localFile
 	err = filepath.Walk(root, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1241,7 +1284,7 @@ func buildManifest(local, dest string) ([]localFile, error) {
 		rel = filepath.ToSlash(rel)
 		files = append(files, localFile{
 			abs:     p,
-			rel:     prefix + "/" + rel,
+			rel:     joinRel(prefix, rel),
 			size:    uint64(info.Size()),
 			mtimeNs: uint64(info.ModTime().UnixNano()),
 		})
@@ -1255,7 +1298,7 @@ type resumeInfo struct {
 	have   *Bitmap // valid when status == FsPartial
 }
 
-func runTransfer(host string, port int, token, local, dest string) {
+func runTransfer(host string, port int, token, local, dest string, deleteAfter bool) {
 	files, err := buildManifest(local, dest)
 	if err != nil {
 		die("manifest: %v", err)
@@ -1272,6 +1315,13 @@ func runTransfer(host string, port int, token, local, dest string) {
 		err := transferAttempt(host, port, token, files)
 		if err == nil {
 			logf("complete")
+			if deleteAfter {
+				if err := os.RemoveAll(local); err != nil {
+					warnMsg(fmt.Sprintf("--delete-after: %v", err))
+				} else {
+					okMsg(fmt.Sprintf("removed local source: %s", cBold(local)))
+				}
+			}
 			return
 		}
 		logf("attempt %d/%d failed: %v", attempt, ClientRetries, err)
@@ -2004,9 +2054,9 @@ func usage() {
 	banner("secure resumable file transfer")
 	w := os.Stderr
 	fmt.Fprintln(w, cBold("USAGE"))
-	fmt.Fprintf(w, "  %s %s %s %s %s\n",
+	fmt.Fprintf(w, "  %s %s %s %s %s %s\n",
 		cGreen("ntcp"), cCyan("<local>"), cCyan("<host[:port]>"),
-		cCyan("<token>"), cDim("[remote-dir]"))
+		cCyan("<token>"), cDim("[remote-dir]"), cDim("[--delete-after]"))
 	fmt.Fprintln(w, cDim("      send a file or directory to the server"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, cBold("SERVICE"))
@@ -2030,11 +2080,26 @@ func usage() {
 	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
 		"ntcp ./build/ 1.2.3.4 "+cYellow("TOKEN")+" releases/2026-06-03/")
 	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
+		"ntcp ./nltk_data/ 1.2.3.4 "+cYellow("TOKEN")+" /var/log/nltk/")
+	fmt.Fprintf(w, "  %s %s\n", cDim("$"),
 		"ntcp ./index.css 1.2.3.4 "+cYellow("TOKEN")+" css/main.css")
+	fmt.Fprintf(w, "  %s %s %s\n", cDim("$"),
+		"ntcp ./build.tar 1.2.3.4 "+cYellow("TOKEN"), cMagenta("--delete-after"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, cBold("REMOTE-DIR"))
-	fmt.Fprintln(w, cDim("  Optional 4th argument: relative path under the server data dir."))
-	fmt.Fprintln(w, cDim("  Must NOT be absolute and must NOT contain \"..\""))
+	fmt.Fprintln(w, cDim("  Optional 4th argument. Two forms:"))
+	fmt.Fprintf(w, "    %s %s  %s\n", cCyan("releases/v1/"),
+		cDim("→"), cDim("relative; written under server data dir"))
+	fmt.Fprintf(w, "    %s   %s  %s\n", cCyan("/var/log/nltk/"),
+		cDim("→"), cDim("absolute; daemon writes there directly"))
+	fmt.Fprintln(w, cDim("  Trailing slash on local source: send contents only (rsync-style)."))
+	fmt.Fprintln(w, cDim("  \"..\" is rejected on both client and server (path traversal)."))
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, cBold("FLAGS"))
+	fmt.Fprintf(w, "  %s   %s\n", cMagenta("--delete-after"),
+		cDim("remove local source after a fully successful transfer"))
+	fmt.Fprintf(w, "  %s             %s\n", cMagenta("--rm"),
+		cDim("alias for --delete-after"))
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, cBold("ENV"))
 	fmt.Fprintf(w, "  %s            %s (default %s)\n", cCyan("NTCP_PORT"),
@@ -2078,18 +2143,31 @@ func main() {
 		tokenCmd(os.Args[2:])
 		return
 	}
-	if len(os.Args) < 4 || len(os.Args) > 5 {
+	// Parse transfer-mode args. --delete-after may appear anywhere after
+	// the subcommand position; everything else is positional.
+	args := os.Args[1:]
+	var deleteAfter bool
+	positional := args[:0]
+	for _, a := range args {
+		switch a {
+		case "--delete-after", "--rm":
+			deleteAfter = true
+		default:
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) < 3 || len(positional) > 4 {
 		usage()
 		os.Exit(1)
 	}
-	local := os.Args[1]
-	hostport := os.Args[2]
-	token := os.Args[3]
+	local := positional[0]
+	hostport := positional[1]
+	token := positional[2]
 	dest := ""
-	if len(os.Args) == 5 {
-		dest = os.Args[4]
-		if strings.HasPrefix(dest, "/") || strings.Contains(dest, "..") {
-			die("remote-dir must be relative and must not contain '..': %q", dest)
+	if len(positional) == 4 {
+		dest = positional[3]
+		if strings.Contains(dest, "..") {
+			die("remote-dir must not contain '..': %q", dest)
 		}
 	}
 	host, portStr, err := net.SplitHostPort(hostport)
@@ -2103,5 +2181,5 @@ func main() {
 			port = p
 		}
 	}
-	runTransfer(host, port, token, local, dest)
+	runTransfer(host, port, token, local, dest, deleteAfter)
 }

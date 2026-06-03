@@ -14,6 +14,7 @@ Detay dosyada; burada **tek satır pointer + hook** (~150 karakter altı).
 - [3kr.org sunucu kurulum](project-3kr-server-setup.md) — 185.122.200.38, Apache vhost + Let's Encrypt + /install 302 redirect
 - [v0.2.0 mtime + remote-dir + wire NTF5](project-v0.2.0-mtime-and-remote-dir.md) — content drift tespiti, alt klasör seçimi
 - [v0.3.0 renkli UI + hot-reload](project-v0.3.0-color-ui.md) — ANSI banner, animasyonlu progress, token store hot-reload
+- [v0.4.0 absolute remote-dir + --delete-after](project-v0.4.0-absolute-and-delete.md) — sandbox-out yazma, rsync trailing slash, lokal silme
 
 ## User
 

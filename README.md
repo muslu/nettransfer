@@ -61,16 +61,25 @@ sudo ntcp init
 ntcp /yol/dosya 1.2.3.4 <token>
 # port belirterek
 ntcp /yol/klasor 1.2.3.4:2396 <token>
-# sunucudaki alt klasöre yaz
+# sunucudaki ALT klasöre (sandbox altı)
 ntcp /yol/build/ 1.2.3.4 <token> releases/2026-06-03/
+# sunucudaki ABSOLUTE yola (sandbox dışı)
+ntcp /yol/nltk_data/ 1.2.3.4 <token> /var/log/nltk/
 # tek dosyayı yeniden adlandırarak yaz
 ntcp /yol/index.css 1.2.3.4 <token> css/main.css
+# başarılı transfer sonrası lokal kaynağı sil
+ntcp /yol/build.tar 1.2.3.4 <token> --delete-after
 ```
 
 - Bir klasör verilirse içeriği yinelemeli olarak kopyalanır.
 - Aynı komut tekrar çalıştırılırsa kesilen transfer kaldığı yerden devam eder.
-- 4. opsiyonel `remote-dir` argümanı sunucudaki data dizini altında alt yol seçer; `..` ve absolute path reddedilir (sandbox).
+- 4. opsiyonel `remote-dir` argümanı sunucudaki hedef yolu seçer:
+  - **Relative** (`releases/v1/`) → `<server data dir>/releases/v1/<file>` (sandbox altı).
+  - **Absolute** (`/var/log/nltk/`) → daemon doğrudan o yola yazar (daemon UID'nin yetkisi varsa).
+  - `..` her iki tarafta da reddedilir.
+- **rsync-style trailing slash**: lokal `src/` (slash var) → içerik direkt dest'e. `src` (slash yok) → `src` top dir adı dest'e eklenir.
 - Dosya **boyutu aynı ama içeriği değiştiyse** (örn. CSS'de inline edit), server mtime farkını tespit edip yeniden gönderir.
+- **`--delete-after`** (alias: `--rm`) — sadece tüm dosyalar başarıyla teslim edilirse lokal kaynak silinir.
 
 ## Komutlar
 

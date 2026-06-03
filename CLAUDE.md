@@ -34,7 +34,7 @@ derler ve GitHub Release oluşturur.
 
 | Komut | Açıklama |
 |---|---|
-| `ntcp <local> <host[:2396]> <token> [remote-dir]` | Gönder; opsiyonel `remote-dir` server data altında alt yol (relative, `..` yasak) |
+| `ntcp <local> <host[:2396]> <token> [remote-dir] [--delete-after\|--rm]` | Gönder; `remote-dir` relative (sandbox altı) veya absolute (daemon doğrudan yazar). `..` yasak. `local` trailing slash → içerik direkt (rsync). `--delete-after` başarı sonrası lokali siler |
 | `ntcp install` | Servis kur + ilk token üret |
 | `ntcp init [BASE_DIR]` | Token modu seç (kalıcı / süreli TTL) |
 | `ntcp token [--ttl 1h] [BASE_DIR]` | Yeni token üret |
