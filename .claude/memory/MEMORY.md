@@ -11,6 +11,7 @@ Detay dosyada; burada **tek satır pointer + hook** (~150 karakter altı).
 - [GitHub release pipeline + 3kr.org redirect](project-github-release.md) — yayın hedefi, URL şeması, 6-platform matrix
 - [Token TTL modu kararı](project-token-ttl-decision.md) — neden TTL, mode.txt formatı, default 24h
 - [İlk yapım — 2026-06-03](project-initial-build-2026-06-03.md) — port 2396 + .emr + TTL + GitHub Actions tek seferde eklendi
+- [3kr.org sunucu kurulum](project-3kr-server-setup.md) — 185.122.200.38, Apache vhost + Let's Encrypt + /install 302 redirect
 
 ## User
 
