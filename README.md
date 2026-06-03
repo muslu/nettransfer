@@ -1,25 +1,57 @@
 # ntcp — nettransfer
 
-> İki sunucu arasında **hızlı, kesintisiz, kaldığı yerden devam eden, güvenli**
-> dosya ve klasör transferi. Tek dosya Go binary, stdlib-only, dış bağımlılık yok.
+```
+   ███╗   ██╗████████╗ ██████╗██████╗
+   ████╗  ██║╚══██╔══╝██╔════╝██╔══██╗
+   ██╔██╗ ██║   ██║   ██║     ██████╔╝
+   ██║╚██╗██║   ██║   ██║     ██╔═══╝
+   ██║ ╚████║   ██║   ╚██████╗██║
+   ╚═╝  ╚═══╝   ╚═╝    ╚═════╝╚═╝
+   secure resumable file transfer
+```
 
-[![release](https://github.com/muslu/nettransfer/actions/workflows/release.yml/badge.svg)](https://github.com/muslu/nettransfer/actions/workflows/release.yml)
+İki sunucu arasında **hızlı, kesintisiz, kaldığı yerden devam eden, güvenli** dosya ve klasör transferi. **Tek dosya Go binary** — stdlib only, dış bağımlılık yok.
+
+[![release](https://github.com/muslu/nettransfer/actions/workflows/release.yml/badge.svg)](https://github.com/muslu/nettransfer/releases)
 [![ci](https://github.com/muslu/nettransfer/actions/workflows/ci.yml/badge.svg)](https://github.com/muslu/nettransfer/actions/workflows/ci.yml)
+[![go report](https://img.shields.io/badge/go-1.22%2B-00ADD8.svg)](https://go.dev)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ---
 
-## Özellikler
+## TL;DR
 
-- **Tek komut transfer** — `ntcp dosya ip.ad.re.si token` — fazlası yok
-- **Kaldığı yerden devam** — 4 MiB blok bitmap'i (`.emr.bm`) ile kesinti sonrası sadece eksik bloklar gönderilir
-- **TLS 1.3 + TOFU pinning** — kendinden imzalı sertifika, `~/.ntcp/known_hosts` benzeri pinleme
-- **SHA-256 token store** — raw token asla diske yazılmaz; constant-time karşılaştırma
-- **TTL token modu** — `ntcp init` ile kalıcı / süreli (1h, 24h, 7d) token seçimi; süre dolan token otomatik geçersizleşir
-- **Çoklu blok paralel decode** — `runtime.NumCPU()` kadar worker, `pwrite` ile güvenli yazım
-- **CRC32-Castagnoli** her blok için hatalı veri tespiti
-- **Cross-platform** — Linux, macOS, Windows tek binary; systemd / launchd / Windows Service entegrasyonu
-- **Rate limit + bağlantı tavanı** — flood koruması (60 istek/IP/dk, 100 eşzamanlı bağlantı)
-- **Path confinement** — server tarafında alıcı klasörü dışına yazılamaz
+```bash
+# Alıcı (sadece bir kez)
+curl -fsSL 3kr.org/install | sudo sh
+sudo ntcp init      # token modu seç (kalıcı / TTL)
+
+# Gönderici
+ntcp ./build/ 1.2.3.4 <token> /var/www/site/
+```
+
+- ✦ Default port: **2396**
+- ✦ Resume artıkları: **`.emr`** + `.emr.bm`
+- ✦ Wire: **TLS 1.3 + TOFU pinning**
+- ✦ Default install dir: `/etc/ntcp/` (Linux), `~/Library/Application Support/ntcp/` (macOS), `C:\ProgramData\ntcp\` (Windows)
+
+---
+
+## Neden ntcp?
+
+| | rsync over SSH | scp | rclone | **ntcp** |
+|---|---|---|---|---|
+| Kaldığı yerden devam | ✓ | ✗ | ✓ | ✓ |
+| TLS şifreleme | ✓ (SSH) | ✓ (SSH) | ✓ | ✓ (TLS 1.3) |
+| Parola yerine token | ✗ | ✗ | ✓ | ✓ (TTL'li) |
+| SSH erişimi gerekmez | ✗ | ✗ | ✓ | **✓** |
+| Tek binary, dependency yok | ✗ | ✗ | ✗ | **✓** |
+| Servis olarak kurulur | ✗ | ✗ | ✗ | **✓** |
+| Animasyonlu progress bar | ✗ | ✓ (kısmen) | ✓ | **✓** |
+| 4 MiB blok bitmap resume | ✗ | ✗ | ✗ | **✓** |
+| Cross-platform tek dosya | ~ | ~ | ✓ | **✓** |
+
+---
 
 ## Kurulum
 
@@ -35,86 +67,160 @@ curl -fsSL 3kr.org/install | sudo sh
 irm 3kr.org/install.ps1 | iex
 ```
 
-### Manuel indirme
+### Manuel
 
-`https://github.com/muslu/nettransfer/releases/latest/download/ntcp-<os>-<arch>[.exe]` — Linux/macOS için chmod +x, Windows için doğrudan çalıştırın.
+`https://github.com/muslu/nettransfer/releases/latest` adresinden işletim sistemine uygun binary'yi indir, çalıştırılabilir yap.
 
-Desteklenen platformlar: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`, `windows/386`.
+**Desteklenen platformlar**: linux/amd64+arm64, darwin/amd64+arm64, windows/amd64+386.
+
+---
 
 ## Hızlı Başlangıç
 
-### Alıcı sunucu (bir kez)
+### Adım 1 — Alıcı sunucu (bir kez)
 
 ```bash
-# Kurulum servis olarak kaydeder, ilk token'ı bastırır
-sudo ntcp install
-
-# (opsiyonel) Token modunu seç — kalıcı veya süreli TTL
-sudo ntcp init
+sudo ntcp install     # servis kur + ilk token üret
+sudo ntcp init        # token modunu seç (interaktif)
 ```
 
-`ntcp install` sonrası ekrana basılan token'ı not edin. Ek token üretmek için `sudo ntcp token --ttl 1h`.
-
-### Gönderen makine
+`ntcp install` ekrana **bir kez** token bastırır — kaydet, kaybedersen yeni token üret:
 
 ```bash
-ntcp /yol/dosya 1.2.3.4 <token>
-# port belirterek
-ntcp /yol/klasor 1.2.3.4:2396 <token>
-# sunucudaki ALT klasöre (sandbox altı)
-ntcp /yol/build/ 1.2.3.4 <token> releases/2026-06-03/
-# sunucudaki ABSOLUTE yola (sandbox dışı)
-ntcp /yol/nltk_data/ 1.2.3.4 <token> /var/log/nltk/
-# tek dosyayı yeniden adlandırarak yaz
-ntcp /yol/index.css 1.2.3.4 <token> css/main.css
-# başarılı transfer sonrası lokal kaynağı sil
-ntcp /yol/build.tar 1.2.3.4 <token> --delete-after
+sudo ntcp token              # mevcut moda göre üretir
+sudo ntcp token --ttl 1h     # özel süreli token
 ```
 
-- Bir klasör verilirse içeriği yinelemeli olarak kopyalanır.
-- Aynı komut tekrar çalıştırılırsa kesilen transfer kaldığı yerden devam eder.
-- 4. opsiyonel `remote-dir` argümanı sunucudaki hedef yolu seçer:
-  - **Relative** (`releases/v1/`) → `<server data dir>/releases/v1/<file>` (sandbox altı).
-  - **Absolute** (`/var/log/nltk/`) → daemon doğrudan o yola yazar (daemon UID'nin yetkisi varsa).
-  - `..` her iki tarafta da reddedilir.
-- **rsync-style trailing slash**: lokal `src/` (slash var) → içerik direkt dest'e. `src` (slash yok) → `src` top dir adı dest'e eklenir.
-- Dosya **boyutu aynı ama içeriği değiştiyse** (örn. CSS'de inline edit), server mtime farkını tespit edip yeniden gönderir.
-- **`--delete-after`** (alias: `--rm`) — sadece tüm dosyalar başarıyla teslim edilirse lokal kaynak silinir.
+### Adım 2 — Gönderici makine
 
-## Komutlar
+```bash
+# Tek dosya
+ntcp ./build.tar 1.2.3.4 <token>
+
+# Klasör
+ntcp ./dist/ 1.2.3.4 <token>
+
+# Port belirt
+ntcp ./build.tar 1.2.3.4:2396 <token>
+
+# Sunucuda HEDEF YOL belirt
+ntcp ./site.tar 1.2.3.4 <token> /var/www/site/
+
+# Başarılı transferden sonra lokali sil
+ntcp ./build.tar 1.2.3.4 <token> --delete-after
+```
+
+Aynı komutu tekrar çalıştırırsan: yarıda kalan transfer **kaldığı yerden devam** eder; başarıyla teslim edilmiş dosyalar **tekrar gönderilmez** (size+mtime ile tespit).
+
+---
+
+## ⚠️ Hedef Yol Kuralları (en sık karıştırılan konu)
+
+`ntcp <local> <host> <token> [remote-dir]` — `[remote-dir]` 4. opsiyonel argümandır. **İki şey karara etkili:**
+
+1. **Lokal trailing slash** → top dir adının dahil edilip edilmediği (rsync semantik)
+2. **Hedef absolute / relative** → sandbox altı veya dışı
+
+### Kural tablosu
+
+| Lokal | `[remote-dir]` | Sunucu sonucu |
+|---|---|---|
+| `src/` | _(yok)_ | `<data>/<içerik>` |
+| `src` | _(yok)_ | `<data>/src/<içerik>` |
+| `src/` | `tgt/` | `<data>/tgt/<içerik>` |
+| `src` | `tgt/` | `<data>/tgt/src/<içerik>` |
+| `src/` | `/opt/foo/` | `/opt/foo/<içerik>` |
+| `src` | `/opt/foo/` | `/opt/foo/src/<içerik>` |
+| `src/` | `/opt/foo/src/` | `/opt/foo/src/<içerik>` |
+
+### Pratik tavsiyeler
+
+> 💡 **En sezgisel formül**: hedef olarak **tam yolu** yaz (`/opt/foo/src/`). Sonra lokal'in slash'i ne olursa olsun aynı sonucu alırsın.
+
+```bash
+# Ne yaparsan yap /var/www/site/ altına gider:
+ntcp ./build/  1.2.3.4 TOKEN /var/www/site/
+ntcp ./build   1.2.3.4 TOKEN /var/www/site/build/
+```
+
+### `..` ve sandbox
+
+- `..` **her iki tarafta** reddedilir (path traversal guard)
+- Relative hedef (`releases/v1/`) → server data dizini altı (sandbox)
+- Absolute hedef (`/opt/foo/`) → daemon UID'nin yazma izni olan herhangi bir yere
+
+### systemd sandbox
+
+Default systemd unit'i `ProtectSystem=full` + `ReadWritePaths=/etc/ntcp` ile birlikte gelir:
+
+| Yazılabilir varsayılan | Yazılamaz varsayılan |
+|---|---|
+| `/var/`, `/home/`, `/tmp/`, `/srv/`, `/opt/`, `/root/`, `/etc/ntcp/` | `/usr/`, `/boot/`, `/etc/<ntcp dışı>` |
+
+Yasaklı yerlere yazmak için `/etc/systemd/system/ntcp.service` içine ek `ReadWritePaths=...` satırı ekleyip `systemctl daemon-reload && systemctl restart ntcp`.
+
+---
+
+## Komut Referansı
+
+```
+ntcp <local> <host[:port]> <token> [remote-dir] [--delete-after|--rm]
+ntcp install
+ntcp init  [BASE_DIR]
+ntcp token [--ttl <1h|24h|7d|0>] [BASE_DIR]
+ntcp daemon [BASE_DIR]
+ntcp uninstall
+```
 
 | Komut | Açıklama |
 |---|---|
-| `ntcp <local> <host[:2396]> <token>` | Dosya/klasör gönder (asgari kullanım) |
-| `ntcp install` | Servis kur + ilk token üret |
-| `ntcp init [BASE_DIR]` | Token modu seç (kalıcı / süreli TTL) |
-| `ntcp token [--ttl 1h] [BASE_DIR]` | Yeni token üret |
-| `ntcp daemon [BASE_DIR]` | Foreground (servis entry) |
-| `ntcp uninstall` | Servisi kaldır |
+| `ntcp <local> <host[:port]> <token>` | Tek dosya veya klasör gönder (asgari kullanım) |
+| `<token>` sonrası `[remote-dir]` | Sunucudaki hedef yol — relative veya absolute |
+| `<token>` sonrası `--delete-after` / `--rm` | Başarılı transfer sonrası lokal kaynağı sil |
+| `ntcp install` | Servis kur, ilk token üret, ekrana bastır |
+| `ntcp init` | Token modu seç (interaktif: persistent / TTL) |
+| `ntcp token [--ttl <duration>]` | Yeni token üret; TTL=0 → kalıcı (mode'u override eder) |
+| `ntcp daemon` | Foreground daemon (servis entry point) |
+| `ntcp uninstall` | Servisi kaldır (cert/keys/tokens kalır) |
 
-## Token Modları
+---
 
-`ntcp init` interaktif olarak iki seçenek sunar:
+## Token Modu
 
-| Mod | Davranış |
-|---|---|
-| **Kalıcı** | Token süresiz geçerli, manuel silinene kadar kullanılır |
-| **Süreli (TTL)** | Token belirtilen süre (`1h`, `24h`, `7d`) sonunda otomatik geçersiz olur |
+`ntcp init` ile iki mod arasında seçim:
 
-Mod `<BASE_DIR>/mode.txt` dosyasına kaydedilir. Süresi geçen tokenlar daemon tarafından her 10 dk'da bir temizlenir (`tokens.txt` atomic rewrite). `ntcp token --ttl 0` mode'u ezerek tek seferlik kalıcı token üretir.
+| Mod | Davranış | `tokens.txt` satırı |
+|---|---|---|
+| **Kalıcı (persistent)** | Token süresiz; manuel silinene kadar kullanılır | `sha256:<hex>` |
+| **Süreli (TTL)** | Belirli süre (örn. `1h`, `24h`, `7d`) sonunda otomatik geçersiz | `sha256:<hex> expires=<RFC3339>` |
+
+Süresi geçen tokenlar daemon tarafından **her 10 dakikada bir** otomatik temizlenir (atomic rewrite).
+
+```bash
+sudo ntcp init                        # interaktif mod seçimi
+sudo ntcp token                       # mevcut moda göre yeni token
+sudo ntcp token --ttl 30m             # 30 dakikalık (mode override)
+sudo ntcp token --ttl 0               # kalıcı (TTL modundayken bile)
+```
+
+### Token store hot-reload
+
+`ntcp token` veya `ntcp init` ile dışarıdan eklenen tokenlar **daemon restart gerektirmez** — sunucu her Verify() çağrısında `tokens.txt` mtime'ını kontrol edip değiştiyse otomatik yeniden yükler.
+
+---
 
 ## Yapılandırma
 
 ### Ortam Değişkenleri
 
-| Değişken | Varsayılan | Açıklama |
+| Değişken | Default | Açıklama |
 |---|---|---|
 | `NTCP_PORT` | `2396` | Dinleme / bağlantı portu |
-| `NTCP_BASE` | OS'a göre değişir | Server data dizini |
-| `NTCP_INSECURE` | (boş) | `1` ise TOFU pinning atlanır (yalnız test) |
-| `NTCP_FINGERPRINT` | (boş) | Sunucu sertifikası için SHA-256 pin |
+| `NTCP_BASE` | OS'a göre | Server BASE_DIR (cert + keys + tokens + data) |
+| `NTCP_INSECURE` | (boş) | `1` ise TOFU pinning atlanır — sadece test/CI |
+| `NTCP_FINGERPRINT` | (boş) | Beklenen sunucu sertifikasının SHA-256 fingerprint'i (pin) |
 
-### Server Data Dizini (BASE_DIR)
+### Server Veri Dizini (BASE_DIR)
 
 | OS | BASE_DIR |
 |---|---|
@@ -122,21 +228,21 @@ Mod `<BASE_DIR>/mode.txt` dosyasına kaydedilir. Süresi geçen tokenlar daemon 
 | macOS | `/Library/Application Support/ntcp/` |
 | Windows | `C:\ProgramData\ntcp\` |
 
-İçerik: `cert.pem`, `key.pem`, `tokens.txt`, `mode.txt`, `data/` (alınan dosyalar).
+İçindekiler:
 
-## Wire Protokolü
+```
+cert.pem       # self-signed sertifika
+key.pem        # özel anahtar (mode 0600)
+tokens.txt     # SHA-256 hashleri (mode 0600)
+mode.txt       # mode=persistent|ttl + default_ttl=...
+data/          # default transfer hedefi (relative remote-dir → bu altı)
+```
 
-| Katman | Detay |
-|---|---|
-| TCP keep-alive | 30 sn |
-| TLS | 1.3 zorunlu, kendinden imzalı sertifika |
-| Magic | `0x4E544634` ("NTF4") |
-| Token | 32 byte random, base64url ile gönderilir |
-| Manifest | `[count u32][name_len u16][name][size u64]…` |
-| Resume reply | her dosya için `FsComplete` / `FsFresh` / `FsPartial` (bitmap) |
-| Chunk header | 20 byte: `file_index u32`, `offset u64`, `length u32`, `crc32c u32` |
-| Blok boyutu | 4 MiB |
-| End marker | `file_index = 0xFFFFFFFF` |
+### TOFU Pin Dosyası (Client)
+
+`~/.ntcp/known_hosts` — `<host>:<port> <sha256_fingerprint>` satırları. Sunucu sertifikası değişirse manuel silinmesi gerekir.
+
+---
 
 ## Servis Yönetimi
 
@@ -144,48 +250,152 @@ Mod `<BASE_DIR>/mode.txt` dosyasına kaydedilir. Süresi geçen tokenlar daemon 
 |---|---|---|
 | Linux | systemd | `/etc/systemd/system/ntcp.service` |
 | macOS | launchd | `/Library/LaunchDaemons/com.ntcp.daemon.plist` |
-| Windows | sc.exe | service name: `ntcp` |
+| Windows | sc.exe | Service name: `ntcp` |
 
-`sudo ntcp install` her şeyi otomatik yapar; manuel adım gerekmez.
+```bash
+# Linux
+sudo systemctl status ntcp
+sudo journalctl -u ntcp -f
+sudo systemctl restart ntcp
 
-## Kaynak Kod / Geliştirme
+# macOS
+sudo launchctl print system/com.ntcp.daemon
+
+# Windows
+sc query ntcp
+```
+
+---
+
+## Çözüm Reçeteleri
+
+### Web sitesini deploy et
+```bash
+# Lokal dist/ → sunucudaki /var/www/site/ (rsync-style)
+ntcp ./dist/ 1.2.3.4 TOKEN /var/www/site/
+```
+
+### Backup gönder, sonra lokali sil
+```bash
+tar czf /tmp/db-$(date +%F).tar.gz /var/lib/postgresql
+ntcp /tmp/db-*.tar.gz 1.2.3.4 TOKEN /srv/backup/ --delete-after
+```
+
+### CSS dosyasını değiştirip yeniden gönder
+```bash
+# İçerik değişirse (boyut aynı olsa bile) server mtime farkından
+# yeniden gönderir; aynı içerik tekrar gönderilirse skip.
+ntcp ./style.css 1.2.3.4 TOKEN /var/www/css/main.css
+```
+
+### CI/CD pipeline (token fingerprint pin)
+```bash
+# Plain-text token yerine GitHub Actions secret ile;
+# pin out-of-band sağlanır ki MITM mümkün olmasın
+export NTCP_FINGERPRINT=37c0eea50b4cc3213189d5746292436f3cdeb731ad385a8e4e36ebc013cb082d
+ntcp ./build.tar 1.2.3.4 "$NTCP_TOKEN" /srv/releases/
+```
+
+### Büyük dosya — kesintiye karşı toleranslı
+```bash
+# Yarıda kesilirse yeniden çalıştır: kaldığı yerden devam eder
+ntcp ./database-50GB.dump 1.2.3.4 TOKEN /srv/dumps/
+```
+
+---
+
+## Wire Protokolü Özeti
+
+| Katman | Detay |
+|---|---|
+| TCP | keep-alive 30 sn, NoDelay, 2 MiB buffer |
+| TLS | 1.3 zorunlu, self-signed sertifika, TOFU pin |
+| Magic | `0x4E544635` (`"NTF5"`) |
+| Token | 32 byte random, base64url; sunucuda sadece SHA-256 hash |
+| Manifest | `[file_count u32]` + N × `(rel u16len_str, size u64, mtime_ns u64)` |
+| Resume reply | Her dosya için `FsComplete` / `FsFresh` / `FsPartial` (bitmap) |
+| Chunk header | 20 byte: `file_index u32`, `offset u64`, `length u32`, `crc32c u32` |
+| Blok | 4 MiB sabit |
+| End marker | `file_index = 0xFFFFFFFF` |
+
+---
+
+## Güvenlik
+
+- **Token**: 32 byte rastgele, base64url ile gösterilir. Sunucuda **asla** raw saklanmaz — yalnız SHA-256 hash (`tokens.txt`, mode 0600).
+- **Constant-time verify**: `subtle.ConstantTimeCompare`, erken çıkış yok (timing attack koruması).
+- **TOFU**: ilk bağlantıda fingerprint pinlenir; sonraki bağlantılarda mismatch ise reddedilir (`~/.ntcp/known_hosts`).
+- **Rate limit**: per-IP 60 deneme/dakika.
+- **Bağlantı tavanı**: 100 eşzamanlı maks.
+- **Path confinement**: `..` ikisinde de reddedilir; relative path sandbox altı.
+- **systemd hardening**: `ProtectSystem=full`, `ProtectHome=true`, `NoNewPrivileges=true`, `ReadWritePaths=/etc/ntcp`.
+
+### Trust model
+
+> Token sahibi sunucuda daemon UID'nin (genelde root) **yazma yetkisi olan** her yere transfer atabilir.
+> Düzgün sandbox için ya relative `[remote-dir]` kullan, ya da systemd unit'inde `ReadWritePaths`'i daralt.
+
+---
+
+## Geliştirme
 
 ```bash
 git clone https://github.com/muslu/nettransfer.git
 cd nettransfer
 go vet .
 go build -o ntcp ntcp.go
-
-# Cross-compile
-GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ntcp-linux-amd64    ntcp.go
-GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o ntcp-darwin-arm64   ntcp.go
-GOOS=windows GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o ntcp-windows-amd64.exe ntcp.go
 ```
 
-Proje tek `ntcp.go` dosyasından oluşur (~1800 satır). `go.mod` boştur (sadece module + go satırı) — dış dependency yok.
-
-## CI / Release
-
-`.github/workflows/release.yml` her `v*` tag push'unda 6 platformu paralel derler ve GitHub Release oluşturur (otomatik changelog ile). Manuel tetikleme `workflow_dispatch` ile mümkün.
+### Cross-compile
 
 ```bash
-git tag v0.1.0
-git push origin v0.1.0
-# → GitHub Actions build + release
+for tgt in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/386; do
+  GOOS=${tgt%/*} GOARCH=${tgt#*/} CGO_ENABLED=0 \
+    go build -trimpath -ldflags='-s -w' \
+    -o ntcp-${tgt%/*}-${tgt#*/}$([ "${tgt%/*}" = "windows" ] && echo .exe) \
+    ntcp.go
+done
 ```
 
-## Güvenlik Notları
+### Lokal smoke test (servis kurmadan)
 
-- Raw token diske **asla** yazılmaz — sadece SHA-256 hash (`tokens.txt`, mode 0600).
-- Token doğrulama constant-time (`subtle.ConstantTimeCompare`), her hash AND'lenir.
-- Self-signed sertifika TOFU ile pinlenir (`~/.ntcp/known_hosts`). İlk bağlantı kabul edilir; sonraki bağlantılarda fingerprint mismatch fail eder.
-- Server tarafında her dosya yolu `safeJoin(base, rel)` ile alıcı klasörüne hapsedilir; `..` ve absolute path reddedilir.
-- Per-IP rate limit (60/dk) ve maksimum eşzamanlı bağlantı (100) flood'a karşı koruma.
+```bash
+NTCP_BASE=/tmp/ntcp-test NTCP_PORT=12396 ./ntcp daemon &
+NTCP_BASE=/tmp/ntcp-test ./ntcp init        # interaktif
+NTCP_INSECURE=1 ./ntcp /tmp/file 127.0.0.1:12396 <token>
+```
+
+### CI
+
+`.github/workflows/release.yml` — `v*` tag push'unda 6 platform matrix build + GitHub Release.
+`.github/workflows/ci.yml` — her push/PR'da `go vet` + build smoke.
+
+```bash
+git tag v0.4.0 && git push origin v0.4.0   # → Actions otomatik release
+```
+
+---
+
+## Sürüm Geçmişi
+
+| Sürüm | Tarih | Öne çıkan |
+|---|---|---|
+| **v0.4.0** | 2026-06-03 | Absolute remote-dir, rsync-style trailing slash, `--delete-after`/`--rm` |
+| **v0.3.1** | 2026-06-03 | `install.sh` ANSI escape literal fix |
+| **v0.3.0** | 2026-06-03 | TTY-aware ANSI UI + animasyonlu progress bar + token store hot-reload |
+| **v0.2.0** | 2026-06-03 | Wire NTF5: manifest'e `mtime_ns` (içerik drift tespiti) + `[remote-dir]` arg |
+| **v0.1.1** | 2026-06-03 | systemd `ReadWritePaths=/etc/ntcp` fix |
+| **v0.1.0** | 2026-06-03 | İlk release: port 2396, `.emr` resume, TLS 1.3 + TOFU, TTL token modu |
+
+---
 
 ## Lisans
 
-MIT — `LICENSE` dosyasını inceleyin.
+MIT — bkz. [LICENSE](LICENSE).
 
-## Katkı / Destek
+---
 
-Issue ve PR'lar memnuniyetle karşılanır. Repo: `https://github.com/muslu/nettransfer`.
+## Topluluk
+
+- Issue & PR: [github.com/muslu/nettransfer](https://github.com/muslu/nettransfer)
+- Kısa URL: `3kr.org/install` → install.sh, `3kr.org/install.ps1` → install.ps1
