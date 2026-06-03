@@ -1400,6 +1400,7 @@ LimitNOFILE=1048576
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
+ReadWritePaths=/etc/ntcp
 
 [Install]
 WantedBy=multi-user.target
