@@ -12,17 +12,20 @@
 
 set -eu
 
-# ANSI colors — disabled when stderr is not a tty (piped to a log, etc.).
-if [ -t 2 ]; then
-    C_RESET='\033[0m'; C_BOLD='\033[1m'; C_DIM='\033[2m'
-    C_RED='\033[31m'; C_GREEN='\033[32m'; C_YELLOW='\033[33m'
-    C_BLUE='\033[34m'; C_CYAN='\033[36m'; C_BCYAN='\033[96m'
+# ANSI colors — store the ESC character literally (not the '\033' string)
+# so that downstream `%s`/echo prints render them as escape codes.
+# Disabled when stderr is not a tty (piped to a log, etc.).
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
+    ESC=$(printf '\033')
+    C_RESET="${ESC}[0m";  C_BOLD="${ESC}[1m";   C_DIM="${ESC}[2m"
+    C_RED="${ESC}[31m";   C_GREEN="${ESC}[32m"; C_YELLOW="${ESC}[33m"
+    C_BLUE="${ESC}[34m";  C_CYAN="${ESC}[36m";  C_BCYAN="${ESC}[96m"
 else
     C_RESET=''; C_BOLD=''; C_DIM=''; C_RED=''; C_GREEN=''
     C_YELLOW=''; C_BLUE=''; C_CYAN=''; C_BCYAN=''
 fi
 
-printf '%b\n' "${C_BCYAN}"
+printf '%s\n' "$C_BCYAN"
 cat <<'EOF'
    ███╗   ██╗████████╗ ██████╗██████╗
    ████╗  ██║╚══██╔══╝██╔════╝██╔══██╗
@@ -31,12 +34,12 @@ cat <<'EOF'
    ██║ ╚████║   ██║   ╚██████╗██║
    ╚═╝  ╚═══╝   ╚═╝    ╚═════╝╚═╝
 EOF
-printf '%b%b   secure resumable file transfer%b\n\n' "$C_RESET" "$C_DIM" "$C_RESET"
+printf '%s%s   secure resumable file transfer%s\n\n' "$C_RESET" "$C_DIM" "$C_RESET"
 
-step()  { printf '  %b→%b %s\n' "$C_CYAN" "$C_RESET" "$1"; }
-okmsg() { printf '  %b✓%b %s\n' "$C_GREEN" "$C_RESET" "$1"; }
-warn()  { printf '  %b!%b %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
-errfail() { printf '  %b✗%b %s\n' "$C_RED" "$C_RESET" "$1"; exit 1; }
+step()    { printf '  %s→%s %s\n' "$C_CYAN"   "$C_RESET" "$1"; }
+okmsg()   { printf '  %s✓%s %s\n' "$C_GREEN"  "$C_RESET" "$1"; }
+warn()    { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$1"; }
+errfail() { printf '  %s✗%s %s\n' "$C_RED"    "$C_RESET" "$1"; exit 1; }
 
 if [ "$(id -u)" != "0" ]; then
     errfail "ntcp installer must run as root (use sudo)."
@@ -82,12 +85,12 @@ step "registering service and generating first token"
 "$DEST" install
 
 printf '\n'
-printf '  %b┌─ Token modu seçimi%b\n' "$C_CYAN" "$C_RESET"
-printf '  %b│%b  %bsudo ntcp init%b\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
-printf '  %b│%b    %b[1]%b Kalıcı  — token süresiz geçerli\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-printf '  %b│%b    %b[2]%b Süreli  — TTL ile otomatik geçersiz (örn. 1h, 24h, 7d)\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
-printf '  %b│%b\n' "$C_CYAN" "$C_RESET"
-printf '  %b│%b  %bnot:%b atlanırsa kurulumdaki token kalıcı olarak saklanır.\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
-printf '  %b└─%b\n' "$C_CYAN" "$C_RESET"
+printf '  %s┌─ Token modu seçimi%s\n' "$C_CYAN" "$C_RESET"
+printf '  %s│%s  %ssudo ntcp init%s\n' "$C_CYAN" "$C_RESET" "$C_GREEN" "$C_RESET"
+printf '  %s│%s    %s[1]%s Kalıcı  — token süresiz geçerli\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
+printf '  %s│%s    %s[2]%s Süreli  — TTL ile otomatik geçersiz (örn. 1h, 24h, 7d)\n' "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET"
+printf '  %s│%s\n' "$C_CYAN" "$C_RESET"
+printf '  %s│%s  %snot:%s atlanırsa kurulumdaki token kalıcı olarak saklanır.\n' "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET"
+printf '  %s└─%s\n' "$C_CYAN" "$C_RESET"
 printf '\n'
-printf '  %bℹ%b  Daha fazla bilgi: %bhttps://github.com/muslu/nettransfer%b\n\n' "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
+printf '  %sℹ%s  Daha fazla bilgi: %shttps://github.com/muslu/nettransfer%s\n\n' "$C_BLUE" "$C_RESET" "$C_DIM" "$C_RESET"
